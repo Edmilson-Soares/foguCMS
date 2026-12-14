@@ -1,0 +1,296 @@
+// Critério da fase 3: papéis e permissões dos administradores, utilizadores da API.
+import { test, describe, expect, beforeAll, afterAll } from "fogu:test"
+import json from "fogu:json"
+import * as apoio from "./apoio.fg"
+import * as server from "../app/server.fg"
+import * as schemas from "../modules/schemas/service.fg"
+import * as content from "../modules/content/service.fg"
+import * as events from "../core/events.fg"
+
+describe("papéis e permissões", () => {
+    let db = nil
+    let h = nil
+    const cfg = { adminToken: nil, corsOrigins: [] }
+    const ART = "api::article.article"
+    const CAT = "api::category.category"
+
+    let call = fn(method, path, body = nil, token = nil) {
+        let headers = { "content-type": "application/json", "user-agent": "testes/1.0" }
+        if token != nil { headers.authorization = "Bearer " + token }
+        const r = h({ method: method, path: path, headers: headers, body: if body == nil { "" } else { json.stringify(body) } })
+        const parsed = if r.body == "" { nil } else { json.parse(r.body)? }
+        return { status: r.status, body: parsed }
+    }
+
+    let s = { owner: nil, author: nil, authorId: nil, editor: nil, reviewer: nil, ownerDoc: nil, authorDoc: nil, publicId: nil, authId: nil, jwt: nil, userId: nil }
+
+    // novo administrador com o papel dado; devolve o token da sessão
+    let admin = fn(email, role) {
+        const r = call("POST", "/admin/users", { data: { email: email, firstname: role, password: "segredo-forte-9", role: role } }, s.owner)
+        expect(r.status).toBe(201)
+        const l = call("POST", "/admin/login", { email: email, password: "segredo-forte-9" })
+        return l.body.data.token, r.body.data.id
+    }
+
+    let upRole = fn(type) {
+        return call("GET", "/admin/end-user-roles", nil, s.owner).body.data.filter((x) => x.type == type)[0]
+    }
+
+    let grant = fn(roleId, actions) {
+        const r = call("PUT", `/admin/end-user-roles/${roleId}`, { data: { permissions: actions } }, s.owner)
+        expect(r.status).toBe(200)
+        return r
+    }
+
+    beforeAll(() => {
+        db = apoio.freshDb()?
+        let registry = schemas.create(db)
+        registry.reload()?
+        const docs = content.create(db, registry, events.create())
+        h = server.build(cfg, db, registry, docs, { ready: true }).handler()
+        const r = call("POST", "/admin/register-admin", { email: "dona@exemplo.pt", password: "segredo-forte-1", firstname: "Dona" })
+        s.owner = r.body.data.token
+        expect(call("POST", "/admin/content-types", { data: apoio.CATEGORY_PLAIN }, s.owner).status).toBe(201)
+        let article = apoio.ARTICLE.clone()
+        article.attributes = apoio.ARTICLE.attributes.filter((a) => a.name != "tags")
+        expect(call("POST", "/admin/content-types", { data: article }, s.owner).status).toBe(201)
+    })
+    afterAll(() => db.close())
+
+    // ------------------------------------------------------------ administradores
+
+    test("papéis de origem e permissões do super-admin", () => {
+        const roles = call("GET", "/admin/roles", nil, s.owner).body.data
+        expect(roles.map((x) => x.code)).toEqual(["super-admin", "editor", "author"])
+        expect(roles[0].userCount).toBe(1)
+        expect(call("GET", "/admin/users/me/permissions", nil, s.owner).body.data).toEqual({ superAdmin: true, permissions: [] })
+        const author = call("GET", "/admin/roles/author", nil, s.owner).body.data
+        expect(author.permissions.filter((p) => p.ownOnly).map((p) => p.action).sort()).toEqual(["delete", "read", "update"])
+    })
+
+    test("author: cria, vê e altera só os seus documentos, e não publica", () => {
+        const [token, id] = admin("autor@exemplo.pt", "author")
+        s.author = token
+        s.authorId = id
+        const perms = call("GET", "/admin/users/me/permissions", nil, token).body.data
+        expect(perms.superAdmin).toBe(false)
+        expect(perms.permissions).toHaveLength(4)
+
+        const mine = call("POST", `/admin/content-manager/${ART}`, { data: { title: "Do autor" } }, token)
+        expect(mine.status).toBe(201)
+        expect(mine.body.data.createdBy.firstname).toBe("author")
+        // o painel manda slug: null quando o campo fica vazio; gera-se a partir do título
+        const sl = call("POST", `/admin/content-manager/${ART}`, { data: { title: "Slug Automático", slug: nil } }, token).body.data
+        expect(sl.slug).toBe("slug-automatico")
+        call("DELETE", `/admin/content-manager/${ART}/${sl.documentId}`, nil, token)
+        s.authorDoc = mine.body.data.documentId
+        const theirs = call("POST", `/admin/content-manager/${ART}`, { data: { title: "Da dona" } }, s.owner)
+        s.ownerDoc = theirs.body.data.documentId
+
+        const list = call("GET", `/admin/content-manager/${ART}`, nil, token)
+        expect(list.body.data.map((x) => x.title)).toEqual(["Do autor"])
+        expect(call("GET", `/admin/content-manager/${ART}`, nil, s.owner).body.data).toHaveLength(2)
+        expect(call("GET", `/admin/content-manager/${ART}/${s.ownerDoc}`, nil, token).status).toBe(404)
+        expect(call("PUT", `/admin/content-manager/${ART}/${s.ownerDoc}`, { data: { title: "Tomado" } }, token).status).toBe(403)
+        expect(call("DELETE", `/admin/content-manager/${ART}/${s.ownerDoc}`, nil, token).status).toBe(403)
+        expect(call("PUT", `/admin/content-manager/${ART}/${s.authorDoc}`, { data: { title: "Do autor, revisto" } }, token).status).toBe(200)
+        const pub = call("POST", `/admin/content-manager/${ART}/${s.authorDoc}/actions/publish`, nil, token)
+        expect(pub.status).toBe(403)
+        expect(pub.body.error.message).toBe("sem permissão para publicar Article")
+
+        const bulk = call("POST", `/admin/content-manager/${ART}/actions/bulk-delete`, { documentIds: [s.ownerDoc] }, token)
+        expect(bulk.body.data.failed[0].error.status).toBe(403)
+
+        const dash = call("GET", "/admin/dashboard", nil, token).body.data
+        expect(dash.totals.documents).toBe(1)
+    })
+
+    test("a REST com sessão de administrador respeita o papel", () => {
+        const drafts = call("GET", "/api/articles?status=draft", nil, s.author)
+        expect(drafts.status).toBe(200)
+        expect(drafts.body.data.map((x) => x.title)).toEqual(["Do autor, revisto"])
+        expect(call("POST", "/api/articles?status=published", { data: { title: "Directo" } }, s.author).status).toBe(403)
+        expect(call("PUT", `/api/articles/${s.ownerDoc}`, { data: { title: "x" } }, s.author).status).toBe(403)
+    })
+
+    test("editor: tudo no Content Manager", () => {
+        const [token, _id] = admin("editor@exemplo.pt", "editor")
+        s.editor = token
+        expect(call("GET", `/admin/content-manager/${ART}`, nil, token).body.data).toHaveLength(2)
+        expect(call("POST", `/admin/content-manager/${ART}/${s.authorDoc}/actions/publish`, nil, token).status).toBe(200)
+        expect(call("PUT", "/admin/roles/editor", { data: { name: "x" } }, token).status).toBe(403)
+    })
+
+    test("papel personalizado com campos limitados", () => {
+        const r = call("POST", "/admin/roles", { data: {
+            name: "Revisor de conteúdos",
+            description: "Corrige títulos",
+            permissions: [
+                { action: "read", subject: ART, fields: ["title", "category"] },
+                { action: "update", subject: ART, fields: ["title"] },
+            ],
+        } }, s.owner)
+        expect(r.status).toBe(201)
+        expect(r.body.data.code).toBe("revisor-de-conteudos")
+        expect(r.body.data.permissions).toHaveLength(2)
+
+        const [token, _id] = admin("revisor@exemplo.pt", "revisor-de-conteudos")
+        s.reviewer = token
+        const list = call("GET", `/admin/content-manager/${ART}`, nil, token).body.data
+        expect(list).toHaveLength(2)
+        expect(list[0].has("title")).toBe(true)
+        expect(list[0].has("content")).toBe(false)
+
+        // campos fora da regra são ignorados na escrita
+        const up = call("PUT", `/admin/content-manager/${ART}/${s.ownerDoc}`, { data: { title: "Título corrigido", content: "não passa" } }, token)
+        expect(up.status).toBe(200)
+        const seen = call("GET", `/admin/content-manager/${ART}/${s.ownerDoc}`, nil, s.owner).body.data
+        expect(seen.title).toBe("Título corrigido")
+        expect(seen.content).toBeNil()
+
+        expect(call("POST", `/admin/content-manager/${ART}`, { data: { title: "Novo" } }, token).status).toBe(403)
+        expect(call("GET", `/admin/content-manager/${CAT}`, nil, token).status).toBe(403)
+        expect(call("GET", "/admin/dashboard", nil, token).body.data.contentTypes.map((x) => x.uid)).toEqual([ART])
+    })
+
+    test("relações para modelos que o papel não lê mostram só o id", () => {
+        const cat = call("POST", `/admin/content-manager/${CAT}`, { data: { name: "Fogo" } }, s.owner).body.data
+        call("PUT", `/admin/content-manager/${ART}/${s.ownerDoc}`, { data: { category: cat.documentId } }, s.owner)
+        const e = call("GET", `/admin/content-manager/${ART}/${s.ownerDoc}?populate=*`, nil, s.reviewer).body.data
+        expect(e.category.documentId).toBe(cat.documentId)
+        expect(e.category.has("name")).toBe(false)
+        const full = call("GET", `/admin/content-manager/${ART}/${s.ownerDoc}?populate=*`, nil, s.owner).body.data
+        expect(full.category.name).toBe("Fogo")
+    })
+
+    test("validação e limites dos papéis", () => {
+        const bad = call("POST", "/admin/roles", { data: { name: "Mau", permissions: [
+            { action: "read", subject: "api::nada.nada" },
+            { action: "voar", subject: "*" },
+            { action: "read", subject: "*", fields: ["title"] },
+        ] } }, s.owner)
+        expect(bad.status).toBe(400)
+        expect(bad.body.error.details.errors.map((e) => e.path)).toEqual(["permissions.0.subject", "permissions.1.action", "permissions.2.fields"])
+        expect(call("POST", "/admin/roles", { data: { name: "editor" } }, s.owner).body.error.details.errors[0].message).toBe("já existe um papel com este nome")
+        expect(call("PUT", "/admin/roles/super-admin", { data: { permissions: [] } }, s.owner).status).toBe(403)
+        expect(call("DELETE", "/admin/roles/super-admin", nil, s.owner).status).toBe(403)
+        const inUse = call("DELETE", "/admin/roles/revisor-de-conteudos", nil, s.owner)
+        expect(inUse.status).toBe(409)
+        expect(inUse.body.error.message).toBe("1 administrador tem este papel: mude-lhes o papel primeiro")
+        const unknown = call("POST", "/admin/users", { data: { email: "x@exemplo.pt", firstname: "X", password: "segredo-forte-9", role: "nada" } }, s.owner)
+        expect(unknown.body.error.details.errors[0].path).toBe("role")
+        const temp = call("POST", "/admin/roles", { data: { name: "Temporário" } }, s.owner).body.data
+        expect(call("DELETE", `/admin/roles/${temp.code}`, nil, s.owner).status).toBe(204)
+        expect(call("GET", "/admin/roles", nil, s.author).status).toBe(403)
+    })
+
+    // ------------------------------------------------------------ utilizadores da API
+
+    test("o papel Public decide o que se lê sem sessão", () => {
+        s.publicId = upRole("public").id
+        s.authId = upRole("authenticated").id
+        call("POST", `/admin/content-manager/${ART}/${s.ownerDoc}/actions/publish`, nil, s.owner)
+        const cat = call("GET", `/admin/content-manager/${CAT}`, nil, s.owner).body.data[0]
+        expect(call("POST", `/admin/content-manager/${CAT}/${cat.documentId}/actions/publish`, nil, s.owner).status).toBe(200)
+        expect(call("GET", "/api/articles").status).toBe(403)
+        grant(s.publicId, [`${ART}.find`, `${ART}.findOne`])
+        const list = call("GET", "/api/articles?populate=category")
+        expect(list.status).toBe(200)
+        expect(list.body.data).toHaveLength(2)
+        // Public não lê categorias: a relação mostra só o id
+        const withCat = list.body.data.filter((x) => x.category != nil)[0]
+        expect(withCat.category.has("name")).toBe(false)
+        expect(call("GET", "/api/categories").status).toBe(403)
+        const bad = call("PUT", `/admin/end-user-roles/${s.publicId}`, { data: { permissions: [`${ART}.voar`] } }, s.owner)
+        expect(bad.status).toBe(400)
+    })
+
+    test("registo, login e /users/me", () => {
+        const weak = call("POST", "/api/auth/local/register", { username: "x", email: "nada", password: "curta" })
+        expect(weak.status).toBe(400)
+        expect(weak.body.error.details.errors.map((e) => e.path)).toEqual(["username", "email", "password"])
+
+        const r = call("POST", "/api/auth/local/register", { username: "leitora", email: "Leitora@Exemplo.pt", password: "segredo-leitora-1" })
+        expect(r.status).toBe(200)
+        expect(r.body.jwt.starts_with("fcu_")).toBe(true)
+        expect(r.body.user.email).toBe("leitora@exemplo.pt")
+        expect(r.body.user.role.type).toBe("authenticated")
+        expect(r.body.user.has("password")).toBe(false)
+        s.userId = r.body.user.id
+
+        const dup = call("POST", "/api/auth/local/register", { username: "outra", email: "leitora@exemplo.pt", password: "segredo-leitora-1" })
+        expect(dup.body.error.details.errors[0].message).toBe("já existe uma conta com este email")
+
+        expect(call("POST", "/api/auth/local", { identifier: "leitora", password: "errada-123" }).status).toBe(401)
+        const byName = call("POST", "/api/auth/local", { identifier: "LEITORA", password: "segredo-leitora-1" })
+        expect(byName.status).toBe(200)
+        const byEmail = call("POST", "/api/auth/local", { identifier: "leitora@exemplo.pt", password: "segredo-leitora-1" })
+        s.jwt = byEmail.body.jwt
+        const me = call("GET", "/api/users/me", nil, s.jwt)
+        expect(me.body.username).toBe("leitora")
+        expect(call("GET", "/api/users/me").status).toBe(401)
+        expect(call("GET", "/api/articles", nil, "fcu_" + "0".repeat(64)).status).toBe(401)
+    })
+
+    test("o papel Authenticated decide o que a sessão pode fazer", () => {
+        // Authenticated não herda de Public
+        expect(call("GET", "/api/articles", nil, s.jwt).status).toBe(403)
+        expect(call("POST", "/api/articles", { data: { title: "Da leitora" } }, s.jwt).status).toBe(403)
+        grant(s.authId, [`${ART}.find`, `${ART}.create`])
+        expect(call("GET", "/api/articles", nil, s.jwt).body.data).toHaveLength(2)
+        const created = call("POST", "/api/articles", { data: { title: "Da leitora" } }, s.jwt)
+        expect(created.status).toBe(201)
+        expect(created.body.data.publishedAt).toBeNil()
+        expect(call("GET", "/api/articles?status=draft", nil, s.jwt).status).toBe(403)
+    })
+
+    test("papel da API personalizado e mudança de papel", () => {
+        const r = call("POST", "/admin/end-user-roles", { data: { name: "Assinantes", permissions: [`${CAT}.find`] } }, s.owner)
+        expect(r.status).toBe(201)
+        expect(r.body.data.type).toBe("assinantes")
+        const role = r.body.data
+        expect(call("PUT", `/admin/end-users/${s.userId}`, { data: { role: role.id } }, s.owner).body.data.role.type).toBe("assinantes")
+        expect(call("GET", "/api/categories", nil, s.jwt).status).toBe(200)
+        expect(call("GET", "/api/articles", nil, s.jwt).status).toBe(403)
+        const listed = call("GET", "/admin/end-users?q=leit", nil, s.owner)
+        expect(listed.body.meta.pagination.total).toBe(1)
+        expect(call("GET", `/admin/end-users?role=${role.id}`, nil, s.owner).body.data[0].username).toBe("leitora")
+
+        expect(call("DELETE", `/admin/end-user-roles/${s.publicId}`, nil, s.owner).status).toBe(403)
+        expect(call("DELETE", `/admin/end-user-roles/${role.id}`, nil, s.owner).status).toBe(204)
+        expect(call("GET", "/api/users/me", nil, s.jwt).body.role.type).toBe("authenticated")
+        expect(call("GET", "/admin/end-users", nil, s.editor).status).toBe(403)
+    })
+
+    test("mudar a password troca o token", () => {
+        const wrong = call("POST", "/api/auth/change-password", { currentPassword: "errada-123", password: "nova-leitora-2", passwordConfirmation: "nova-leitora-2" }, s.jwt)
+        expect(wrong.body.error.details.errors[0].path).toBe("currentPassword")
+        const r = call("POST", "/api/auth/change-password", { currentPassword: "segredo-leitora-1", password: "nova-leitora-2", passwordConfirmation: "nova-leitora-2" }, s.jwt)
+        expect(r.status).toBe(200)
+        expect(call("GET", "/api/users/me", nil, s.jwt).status).toBe(401)
+        s.jwt = r.body.jwt
+        expect(call("GET", "/api/users/me", nil, s.jwt).status).toBe(200)
+    })
+
+    test("bloquear uma conta corta as sessões e o login", () => {
+        expect(call("PUT", `/admin/end-users/${s.userId}`, { data: { blocked: true } }, s.owner).body.data.blocked).toBe(true)
+        expect(call("GET", "/api/users/me", nil, s.jwt).status).toBe(401)
+        expect(call("POST", "/api/auth/local", { identifier: "leitora", password: "nova-leitora-2" }).body.error.message).toBe("esta conta está bloqueada")
+        expect(call("DELETE", `/admin/end-users/${s.userId}`, nil, s.owner).status).toBe(204)
+    })
+
+    test("o registo público pode fechar", () => {
+        call("PUT", "/admin/settings", { data: { allowRegister: false } }, s.owner)
+        const r = call("POST", "/api/auth/local/register", { username: "tarde", email: "tarde@exemplo.pt", password: "segredo-tarde-1" })
+        expect(r.status).toBe(403)
+        const made = call("POST", "/admin/end-users", { data: { username: "convidado", email: "convidado@exemplo.pt", password: "segredo-conv-1" } }, s.owner)
+        expect(made.status).toBe(201)
+        expect(made.body.data.role.type).toBe("authenticated")
+    })
+
+    test("apagar um modelo apaga as permissões sobre ele", () => {
+        expect(call("DELETE", `/admin/content-types/${ART}?force=true`, nil, s.owner).status).toBe(200)
+        expect(call("GET", "/admin/roles/revisor-de-conteudos", nil, s.owner).body.data.permissions).toHaveLength(0)
+        expect(call("GET", `/admin/end-user-roles/${s.publicId}`, nil, s.owner).body.data.permissions).toHaveLength(0)
+    })
+})

@@ -1,15 +1,10 @@
-// Administradores do painel.
-//
-// Papéis da fase 2 (o RBAC fino chega na fase 3):
-//   super-admin  tudo: modelos, administradores e definições
-//   editor       Content Manager (todos os conteúdos)
-//   author       Content Manager (igual ao editor até à fase 3)
+// Administradores do painel. O papel é o código de um fogucms_admin_roles
+// (super-admin, editor, author ou um papel criado em Definições → Papéis).
 import password from "fogu:password"
 import regex from "fogu:regex"
 import * as errors from "../../core/errors.fg"
 import * as dbx from "../../core/db.fg"
 
-export const ROLES = ["super-admin", "editor", "author"]
 const REGISTER_LOCK = 7164103
 
 const EMAIL = regex.compile("^[^@\\s]{1,64}@[^@\\s]{1,255}\\.[^@\\s]{1,63}$")?
@@ -19,7 +14,7 @@ const HAS_DIGIT = regex.compile("[0-9]")?
 // hash usado quando o email não existe, para o tempo de resposta não o revelar
 const DUMMY_HASH = password.hash("fogucms-sem-utilizador-0")?
 
-const COLUMNS = "id, email, firstname, lastname, role, is_active, last_login_at, created_at, updated_at"
+const COLUMNS = "id, email, firstname, lastname, role, (SELECT name FROM fogucms_admin_roles WHERE fogucms_admin_roles.code = fogucms_admin_users.role) AS role_name, is_active, last_login_at, created_at, updated_at"
 
 export fn toUser(row) {
     return {
@@ -28,6 +23,7 @@ export fn toUser(row) {
         firstname: row.firstname,
         lastname: row.lastname,
         role: row.role,
+        roleName: row.role_name,
         isActive: row.is_active,
         lastLoginAt: row.last_login_at,
         createdAt: row.created_at,
@@ -79,7 +75,7 @@ fn profile(data, mode) {
     }
     if mode != "profile" && (creating || data.has("role")) {
         const role = data.role ?? "editor"
-        if !ROLES.contains(role) { issues.push({ path: "role", message: `um de: ${ROLES.join(", ")}` }) }
+        if typeof(role) != "str" || role == "" { issues.push({ path: "role", message: "papel obrigatório" }) }
         else { out.role = role }
     }
     if mode == "update" && data.has("isActive") {
@@ -96,6 +92,9 @@ fn profile(data, mode) {
 fn translate(e) {
     if dbx.uniqueConstraint(e) == "fogucms_admin_users_email" {
         return errors.validation("dados inválidos", [{ path: "email", message: "já existe um administrador com este email" }])
+    }
+    if dbx.isForeignKey(e) {
+        return errors.validation("dados inválidos", [{ path: "role", message: "papel desconhecido" }])
     }
     return e
 }

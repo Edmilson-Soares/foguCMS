@@ -169,12 +169,16 @@ describe("administradores e sessões", () => {
         expect(bad.body.error.details.errors.map((e) => e.path)).toEqual(["outra", "defaultPageSize"])
 
         const ok = call("PUT", "/admin/settings", { data: { projectName: "Revista", defaultPageSize: 2 } }, s.ownerToken)
-        expect(ok.body.data).toEqual({ projectName: "Revista", defaultPageSize: 2 })
+        expect(ok.body.data).toEqual({ projectName: "Revista", defaultPageSize: 2, allowRegister: true })
         expect(call("GET", "/admin/init").body.data.projectName).toBe("Revista")
 
         for name in ["Água", "Terra"] {
             call("POST", "/api/categories?status=published", { data: { name: name } }, s.ownerToken)
         }
+        // um modelo novo não é público até o papel Public o poder ler
+        expect(call("GET", "/api/categories").status).toBe(403)
+        const pub = call("GET", "/admin/end-user-roles", nil, s.ownerToken).body.data.filter((x) => x.type == "public")[0]
+        expect(call("PUT", `/admin/end-user-roles/${pub.id}`, { data: { permissions: ["api::category.category.find"] } }, s.ownerToken).status).toBe(200)
         const r = call("GET", "/api/categories")
         expect(r.body.meta.pagination.pageSize).toBe(2)
         expect(r.body.data).toHaveLength(2)
@@ -185,10 +189,11 @@ describe("administradores e sessões", () => {
         expect(call("GET", "/api/categories?pagination[page]=2").body.data).toHaveLength(0)
     })
 
-    test("a REST exige sessão para rascunhos e escritas", () => {
+    test("a REST exige sessão para rascunhos e permissão para escrever", () => {
         expect(call("GET", "/api/categories?status=draft").status).toBe(401)
         expect(call("GET", "/api/categories?status=draft", nil, s.ownerToken).status).toBe(200)
-        expect(call("POST", "/api/categories", { data: { name: "Ar" } }).status).toBe(401)
+        // sem sessão, é o papel Public: não pode criar
+        expect(call("POST", "/api/categories", { data: { name: "Ar" } }).status).toBe(403)
     })
 
     test("demasiadas tentativas de login dão 429", () => {

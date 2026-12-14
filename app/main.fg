@@ -41,8 +41,10 @@ if cfg.adminToken != nil { log.warn("token de serviço activo (FOGUCMS_ADMIN_TOK
 // sessões expiradas: limpeza à hora (o estado vive no PostgreSQL)
 fg fn() {
     loop {
-        const [_r, pe] = db.run("DELETE FROM fogucms_admin_sessions WHERE expires_at <= now()")
-        if pe != nil { log.warn("limpeza de sessões falhou", { msg: pe.message }) }
+        for table in ["fogucms_admin_sessions", "fogucms_up_sessions"] {
+            const [_r, pe] = db.run(`DELETE FROM ${table} WHERE expires_at <= now()`)
+            if pe != nil { log.warn("limpeza de sessões falhou", { table: table, msg: pe.message }) }
+        }
         Fogu.sleep(1h)
     }
 }()

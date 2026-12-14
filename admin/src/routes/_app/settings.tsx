@@ -1,23 +1,48 @@
 import { Link, Outlet, createFileRoute } from "@tanstack/react-router";
-import { MonitorSmartphone, SlidersHorizontal, UserRound, UsersRound, type LucideIcon } from "lucide-react";
+import { KeyRound, MonitorSmartphone, ShieldCheck, SlidersHorizontal, UserRound, Users, UsersRound, type LucideIcon } from "lucide-react";
 import { isSuperAdmin } from "../../lib/session";
 
 export const Route = createFileRoute("/_app/settings")({
   component: SettingsLayout,
 });
 
-type To = "/settings" | "/settings/profile" | "/settings/sessions" | "/settings/users";
+type To = "/settings" | "/settings/profile" | "/settings/sessions" | "/settings/users" | "/settings/roles" | "/settings/end-users" | "/settings/api-roles";
+
+interface Item {
+  to: To;
+  label: string;
+  icon: LucideIcon;
+  hint: string;
+  // true: também activo nas páginas abaixo (ex.: o editor de um papel)
+  nested?: boolean;
+}
 
 function SettingsLayout() {
   const { me } = Route.useRouteContext();
-  const sections: { title: string; items: { to: To; label: string; icon: LucideIcon; hint: string }[] }[] = [
+  const admin = isSuperAdmin(me);
+  const sections: { title: string; items: Item[] }[] = [
     {
       title: "Projecto",
-      items: [
-        { to: "/settings", label: "Geral", icon: SlidersHorizontal, hint: "Nome e API" },
-        ...(isSuperAdmin(me) ? [{ to: "/settings/users" as const, label: "Administradores", icon: UsersRound, hint: "Quem entra no painel" }] : []),
-      ],
+      items: [{ to: "/settings", label: "Geral", icon: SlidersHorizontal, hint: "Nome, API e registo" }],
     },
+    ...(admin
+      ? [
+          {
+            title: "Painel",
+            items: [
+              { to: "/settings/users", label: "Administradores", icon: UsersRound, hint: "Quem entra no painel" },
+              { to: "/settings/roles", label: "Papéis", icon: ShieldCheck, hint: "O que cada administrador pode fazer", nested: true },
+            ] as Item[],
+          },
+          {
+            title: "API",
+            items: [
+              { to: "/settings/end-users", label: "Utilizadores", icon: Users, hint: "Contas da API pública" },
+              { to: "/settings/api-roles", label: "Papéis da API", icon: KeyRound, hint: "Public, Authenticated e outros", nested: true },
+            ] as Item[],
+          },
+        ]
+      : []),
     {
       title: "A minha conta",
       items: [
@@ -40,7 +65,7 @@ function SettingsLayout() {
                 <Link
                   key={i.to}
                   to={i.to}
-                  activeOptions={{ exact: true }}
+                  activeOptions={{ exact: !i.nested }}
                   className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-foreground/75 transition-colors hover:bg-default/70 hover:text-foreground"
                   activeProps={{ className: "!bg-surface !text-foreground shadow-surface [&_svg]:text-ember-500" }}
                 >

@@ -78,6 +78,7 @@ export interface Entry {
   updatedAt: string;
   publishedAt: string | null;
   status?: EntryStatus;
+  createdBy?: { id: number; firstname: string; lastname: string } | null;
   [field: string]: unknown;
 }
 
@@ -106,7 +107,8 @@ export interface ValidationIssue {
 
 // ---------------------------------------------------------------- fase 2
 
-export type Role = "super-admin" | "editor" | "author";
+// código do papel: super-admin, editor, author ou um papel criado em Definições → Papéis
+export type Role = string;
 
 export interface AdminUser {
   id: number | null;
@@ -114,6 +116,7 @@ export interface AdminUser {
   firstname: string;
   lastname: string;
   role: Role;
+  roleName?: string;
   isActive: boolean;
   lastLoginAt?: string | null;
   createdAt?: string;
@@ -133,6 +136,7 @@ export interface Session {
 export interface Settings {
   projectName: string;
   defaultPageSize: number;
+  allowRegister: boolean;
 }
 
 export interface InitInfo {
@@ -144,4 +148,61 @@ export interface SignIn {
   token: string;
   expiresAt: string;
   user: AdminUser;
+}
+
+// ---------------------------------------------------------------- fase 3
+
+export const ADMIN_ACTIONS = ["read", "create", "update", "delete", "publish"] as const;
+export type AdminAction = (typeof ADMIN_ACTIONS)[number];
+
+// subject: uid de um modelo, ou "*" para todos (incluindo os futuros)
+export interface Permission {
+  action: AdminAction;
+  subject: string;
+  fields: string[] | null;
+  ownOnly: boolean;
+}
+
+export interface MyPermissions {
+  superAdmin: boolean;
+  permissions: Permission[];
+}
+
+export interface AdminRole {
+  code: string;
+  name: string;
+  description: string;
+  userCount: number;
+  createdAt: string;
+  updatedAt: string;
+  permissions?: Permission[];
+}
+
+export const API_COLLECTION_ACTIONS = ["find", "findOne", "create", "update", "delete"] as const;
+export const API_SINGLE_ACTIONS = ["find", "update", "delete"] as const;
+export type ApiAction = (typeof API_COLLECTION_ACTIONS)[number];
+
+export interface EndUserRole {
+  id: number;
+  type: string;
+  name: string;
+  description: string;
+  userCount: number;
+  createdAt: string;
+  updatedAt: string;
+  // "<uid>.<acção>"
+  permissions?: string[];
+}
+
+export interface EndUser {
+  id: number;
+  documentId: string;
+  username: string;
+  email: string;
+  provider: string;
+  confirmed: boolean;
+  blocked: boolean;
+  createdAt: string;
+  updatedAt: string;
+  role: { id: number; type: string; name: string };
 }

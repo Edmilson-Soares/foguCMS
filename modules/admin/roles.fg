@@ -1,0 +1,264 @@
+// Papéis e permissões dos administradores (RBAC do painel).
+//
+// Uma permissão diz que um papel pode fazer `action` (read, create, update,
+// delete, publish) nos documentos de `subject` (uid de um modelo, ou "*" para
+// todos, incluindo os que vierem a ser criados). Opcionalmente:
+//   fields   atributos que a permissão cobre (nil = todos)
+//   ownOnly  só documentos criados pelo próprio administrador
+// Uma permissão para um modelo concreto sobrepõe-se à de "*".
+//
+// super-admin tem tudo e não guarda permissões. As permissões ficam em memória;
+// a cópia é substituída inteira a cada alteração (B1).
+import json from "fogu:json"
+import regex from "fogu:regex"
+import * as errors from "../../core/errors.fg"
+import * as dbx from "../../core/db.fg"
+
+export const SUPER = "super-admin"
+export const ACTIONS = ["read", "create", "update", "delete", "publish"]
+export const ALL = "*"
+
+const CODE = regex.compile("^[a-z][a-z0-9-]{1,39}$")?
+const NOT_CODE = regex.compile("[^a-z0-9]+")?
+const ACCENTS = [
+    [regex.compile("[áàâãä]")?, "a"], [regex.compile("[éèêë]")?, "e"], [regex.compile("[íìîï]")?, "i"],
+    [regex.compile("[óòôõö]")?, "o"], [regex.compile("[úùûü]")?, "u"], [regex.compile("ç")?, "c"], [regex.compile("ñ")?, "n"],
+]
+
+// "Revisor de conteúdos" → "revisor-de-conteudos"
+export fn slug(name) {
+    let s = name.lower()
+    for pair in ACCENTS { s = pair[0].replaceAll(s, pair[1]) }
+    s = NOT_CODE.replaceAll(s, "-")
+    while s.starts_with("-") { s = s.slice(1) }
+    while s.ends_with("-") { s = s.slice(0, len(s) - 1) }
+    if len(s) > 32 { s = s.slice(0, 32) }
+    if len(s) < 2 || !CODE.test(s) { s = "papel-" + s }
+    return s
+}
+
+fn toRole(row) {
+    return {
+        code: row.code,
+        name: row.name,
+        description: row.description,
+        userCount: row.user_count ?? 0,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+    }
+}
+
+fn toPermission(row) {
+    return { action: row.action, subject: row.subject, fields: row.fields, ownOnly: row.own_only }
+}
+
+// regra de uma permissão em memória
+fn ruleOf(p) {
+    return { fields: p.fields, ownOnly: p.ownOnly }
+}
+
+const FULL = { fields: nil, ownOnly: false }
+
+fn textField(data, key, max, required, issues) {
+    const v = data[key]
+    if v == nil || (typeof(v) == "str" && v.trim() == "") {
+        if required { issues.push({ path: key, message: "obrigatório" }) }
+        return nil
+    }
+    if typeof(v) != "str" { issues.push({ path: key, message: "tem de ser texto" }); return nil }
+    const t = v.trim()
+    if len(t) > max { issues.push({ path: key, message: `no máximo ${max} caracteres` }) }
+    return t
+}
+
+// Valida a lista de permissões contra os modelos que existem.
+fn checkPermissions(list, schemas, issues) {
+    if typeof(list) != "list" { issues.push({ path: "permissions", message: "tem de ser uma lista" }); return nil }
+    let out = []
+    let seen = []
+    for i, p in list {
+        const path = `permissions.${i}`
+        if typeof(p) != "map" { issues.push({ path: path, message: "tem de ser um objecto" }); continue }
+        if !ACTIONS.contains(p.action) { issues.push({ path: `${path}.action`, message: `uma de: ${ACTIONS.join(", ")}` }); continue }
+        const subject = p.subject
+        const schema = if subject == ALL { nil } else { schemas.get(subject) }
+        if subject != ALL && schema == nil { issues.push({ path: `${path}.subject`, message: `modelo desconhecido: ${subject}` }); continue }
+        const key = `${p.action} ${subject}`
+        if seen.contains(key) { issues.push({ path: path, message: "permissão repetida" }); continue }
+        seen.push(key)
+        let fields = nil
+        if p.fields != nil {
+            if subject == ALL { issues.push({ path: `${path}.fields`, message: "só para um modelo concreto" }); continue }
+            if typeof(p.fields) != "list" { issues.push({ path: `${path}.fields`, message: "tem de ser uma lista de campos" }); continue }
+            fields = []
+            for f in p.fields {
+                if typeof(f) != "str" || schema.byName[f] == nil { issues.push({ path: `${path}.fields`, message: `campo desconhecido: ${f}` }) }
+                else if !fields.contains(f) { fields.push(f) }
+            }
+        }
+        if p.ownOnly != nil && typeof(p.ownOnly) != "bool" { issues.push({ path: `${path}.ownOnly`, message: "tem de ser true ou false" }); continue }
+        // criar não tem dono anterior: a condição não se aplica
+        const own = p.ownOnly == true && p.action != "create"
+        out.push({ action: p.action, subject: subject, fields: fields, ownOnly: own })
+    }
+    return out
+}
+
+export fn create(db) {
+    // cache: { papel: { acção: { subject: regra } } }
+    let cache = {}
+
+    let load = fn() {
+        const rows = db.query("SELECT role, action, subject, fields, own_only FROM fogucms_admin_permissions ORDER BY id")?
+        let next = {}
+        for r in rows {
+            if !next.has(r.role) { next[r.role] = {} }
+            if !next[r.role].has(r.action) { next[r.role][r.action] = {} }
+            next[r.role][r.action][r.subject] = ruleOf(toPermission(r))
+        }
+        cache = next
+        return nil, nil
+    }
+
+    let permissionsOf = fn(code) {
+        const rows = db.query("SELECT role, action, subject, fields, own_only FROM fogucms_admin_permissions WHERE role = $1 ORDER BY subject, action", [code])?
+        return rows.map(toPermission), nil
+    }
+
+    let get = fn(code) {
+        const row = db.one("SELECT r.code, r.name, r.description, r.created_at, r.updated_at, (SELECT count(*)::int FROM fogucms_admin_users u WHERE u.role = r.code) AS user_count FROM fogucms_admin_roles r WHERE r.code = $1", [code])?
+        if row == nil { return nil, errors.notFound("papel não encontrado") }
+        let role = toRole(row)
+        role.permissions = permissionsOf(code)?
+        return role, nil
+    }
+
+    let writePermissions = fn(code, perms) {
+        db.run("DELETE FROM fogucms_admin_permissions WHERE role = $1", [code])?
+        for p in perms {
+            const fields = if p.fields == nil { nil } else { json.stringify(p.fields) }
+            db.run("INSERT INTO fogucms_admin_permissions (role, action, subject, fields, own_only) VALUES ($1, $2, $3, $4::text::jsonb, $5)", [code, p.action, p.subject, fields, p.ownOnly])?
+        }
+        return nil, nil
+    }
+
+    let svc = {}
+    svc.load = load
+
+    // regra que deixa `user` fazer `action` em `uid`, ou nil
+    svc.allow = fn(user, action, uid) {
+        if user == nil { return nil }
+        if user.role == SUPER { return FULL }
+        const byAction = cache[user.role]
+        if byAction == nil { return nil }
+        const bySubject = byAction[action]
+        if bySubject == nil { return nil }
+        return bySubject[uid] ?? bySubject[ALL]
+    }
+
+    // permissões efectivas de um administrador, para o painel
+    svc.describe = fn(user) {
+        if user.role == SUPER { return { superAdmin: true, permissions: [] } }
+        let out = []
+        const byAction = cache[user.role] ?? {}
+        for action, bySubject in byAction {
+            for subject, rule in bySubject {
+                out.push({ action: action, subject: subject, fields: rule.fields, ownOnly: rule.ownOnly })
+            }
+        }
+        return { superAdmin: false, permissions: out }
+    }
+
+    svc.exists = fn(code) {
+        const r = db.one("SELECT EXISTS (SELECT 1 FROM fogucms_admin_roles WHERE code = $1) AS v", [code])?
+        return r.v, nil
+    }
+
+    svc.list = fn() {
+        const rows = db.query("SELECT r.code, r.name, r.description, r.created_at, r.updated_at, (SELECT count(*)::int FROM fogucms_admin_users u WHERE u.role = r.code) AS user_count FROM fogucms_admin_roles r ORDER BY CASE r.code WHEN 'super-admin' THEN 0 WHEN 'editor' THEN 1 WHEN 'author' THEN 2 ELSE 3 END, r.created_at, r.code")?
+        return rows.map(toRole), nil
+    }
+
+    svc.get = get
+
+    // { name, description?, permissions? }
+    svc.create = fn(data, schemas) {
+        if typeof(data) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto") }
+        let issues = []
+        const name = textField(data, "name", 60, true, issues)
+        const description = textField(data, "description", 200, false, issues) ?? ""
+        const perms = if data.permissions == nil { [] } else { checkPermissions(data.permissions, schemas, issues) }
+        if len(issues) > 0 { return nil, errors.validation("dados inválidos", issues) }
+        const code = dbx.tx(db, () => {
+            const same = db.one("SELECT EXISTS (SELECT 1 FROM fogucms_admin_roles WHERE lower(name) = lower($1)) AS v", [name])?
+            if same.v { return nil, errors.validation("dados inválidos", [{ path: "name", message: "já existe um papel com este nome" }]) }
+            const base = slug(name)
+            let candidate = base
+            let n = 1
+            loop {
+                const taken = db.one("SELECT EXISTS (SELECT 1 FROM fogucms_admin_roles WHERE code = $1) AS v", [candidate])?
+                if !taken.v { break }
+                n += 1
+                candidate = `${base}-${n}`
+            }
+            db.run("INSERT INTO fogucms_admin_roles (code, name, description) VALUES ($1, $2, $3)", [candidate, name, description])?
+            writePermissions(candidate, perms)?
+            return candidate, nil
+        })?
+        load()?
+        return get(code)
+    }
+
+    // { name?, description?, permissions? } — as permissões substituem as anteriores
+    svc.update = fn(code, data, schemas) {
+        if code == SUPER { return nil, errors.forbidden("o papel super-admin tem sempre todas as permissões") }
+        if typeof(data) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto") }
+        let issues = []
+        const name = if data.has("name") { textField(data, "name", 60, true, issues) } else { nil }
+        const description = if data.has("description") { textField(data, "description", 200, false, issues) ?? "" } else { nil }
+        const perms = if data.has("permissions") { checkPermissions(data.permissions, schemas, issues) } else { nil }
+        if len(issues) > 0 { return nil, errors.validation("dados inválidos", issues) }
+        dbx.tx(db, () => {
+            const row = db.one("SELECT code FROM fogucms_admin_roles WHERE code = $1 FOR UPDATE", [code])?
+            if row == nil { return nil, errors.notFound("papel não encontrado") }
+            if name != nil {
+                const clash = db.one("SELECT EXISTS (SELECT 1 FROM fogucms_admin_roles WHERE lower(name) = lower($1) AND code <> $2) AS v", [name, code])?
+                if clash.v { return nil, errors.validation("dados inválidos", [{ path: "name", message: "já existe um papel com este nome" }]) }
+                db.run("UPDATE fogucms_admin_roles SET name = $2, updated_at = now() WHERE code = $1", [code, name])?
+            }
+            if description != nil {
+                db.run("UPDATE fogucms_admin_roles SET description = $2, updated_at = now() WHERE code = $1", [code, description])?
+            }
+            if perms != nil {
+                writePermissions(code, perms)?
+                db.run("UPDATE fogucms_admin_roles SET updated_at = now() WHERE code = $1", [code])?
+            }
+            return nil, nil
+        })?
+        load()?
+        return get(code)
+    }
+
+    svc.remove = fn(code) {
+        if code == SUPER { return nil, errors.forbidden("o papel super-admin não se apaga") }
+        dbx.tx(db, () => {
+            const role = get(code)?
+            if role.userCount > 0 {
+                const who = if role.userCount == 1 { "1 administrador tem" } else { `${role.userCount} administradores têm` }
+                return nil, errors.conflict(`${who} este papel: mude-lhes o papel primeiro`)
+            }
+            db.run("DELETE FROM fogucms_admin_roles WHERE code = $1", [code])?
+            return nil, nil
+        })?
+        load()?
+        return nil, nil
+    }
+
+    // um modelo foi apagado: as permissões sobre ele deixam de fazer sentido
+    svc.forgetSubject = fn(uid) {
+        db.run("DELETE FROM fogucms_admin_permissions WHERE subject = $1", [uid])?
+        return load()
+    }
+
+    return svc
+}

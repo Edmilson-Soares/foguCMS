@@ -1,15 +1,22 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { createFileRoute, useBlocker, useNavigate, useRouter } from "@tanstack/react-router";
+import { createFileRoute, redirect, useBlocker, useNavigate, useRouter } from "@tanstack/react-router";
 import { Button, Kbd, Modal, toast } from "@heroui/react";
-import { CloudUpload, CloudOff, RotateCcw, Trash2 } from "lucide-react";
+import { CloudUpload, CloudOff, Lock, RotateCcw, Trash2 } from "lucide-react";
 import { Page } from "../../../../components/AppShell";
 import { EntryField, fromForm, isWide, toForm } from "../../../../components/entry/EntryFields";
 import { CopyButton, PageHeader, StatusBadge } from "../../../../components/ui";
 import { api } from "../../../../lib/api";
 import { describe, fieldErrors } from "../../../../lib/errors";
 import { dateTime, entryLabel, relativeTime } from "../../../../lib/format";
+import { can, covers, fullName } from "../../../../lib/session";
 
 export const Route = createFileRoute("/_app/content-manager/$uid/$documentId")({
+  beforeLoad: ({ context, params }) => {
+    // sem permissão para criar, "nova entrada" volta à lista
+    if (params.documentId === "new" && !can(context.permissions, "create", params.uid)) {
+      throw redirect({ to: "/content-manager/$uid", params: { uid: params.uid } });
+    }
+  },
   loader: async ({ params }) => {
     const [ct, entry] = await Promise.all([
       api.contentType(params.uid),
@@ -30,12 +37,29 @@ type Values = Record<string, unknown>;
 function EntryEditor() {
   const { uid, documentId } = Route.useParams();
   const { ct, entry } = Route.useLoaderData();
+  const { me, permissions } = Route.useRouteContext();
   const navigate = useNavigate();
   const router = useRouter();
   const def = ct.definition;
   const isNew = documentId === "new";
   const dp = def.draftAndPublish !== false;
   const isSingle = def.kind === "singleType";
+
+  // permissões do papel; com ownOnly, só nos documentos que o próprio criou
+  const own = isNew || (entry?.createdBy?.id ?? null) === me.id;
+  const allowed = (action: "read" | "create" | "update" | "delete" | "publish") => {
+    const r = can(permissions, action, uid);
+    return r && (!r.ownOnly || own) ? r : null;
+  };
+  const readRule = allowed("read");
+  const writeRule = isNew ? allowed("create") : allowed("update");
+  const canPublish = !!allowed("publish");
+  const canDelete = !!allowed("delete");
+  const canWrite = !!writeRule;
+  // campos visíveis: os que o papel lê (ou, numa entrada nova, os que pode criar)
+  const shown = def.attributes.filter((a) => covers(readRule, a.name) || (isNew && covers(writeRule, a.name)));
+  const editable = (name: string) => covers(writeRule, name);
+  const restricted = shown.some((a) => !editable(a.name));
 
   const initial = useMemo(() => {
     const v: Values = {};
@@ -62,6 +86,8 @@ function EntryEditor() {
     const errs: Record<string, string> = {};
     for (const a of def.attributes) {
       if (a.type === "relation" && a.mappedBy) continue;
+      // campos fora da permissão não se enviam (o servidor também os ignora)
+      if (!editable(a.name)) continue;
       const r = fromForm(a, values[a.name]);
       if (r.error) errs[a.name] = r.error;
       else if (r.value !== undefined) out[a.name] = r.value;
@@ -101,12 +127,12 @@ function EntryEditor() {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        if (!busy) void save();
+        if (!busy && canWrite) void save();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [save, busy]);
+  }, [save, busy, canWrite]);
 
   const act = async (action: "publish" | "unpublish" | "discard") => {
     if (dirty && action === "publish") {
@@ -163,22 +189,36 @@ function EntryEditor() {
           </>
         }
         actions={
-          <Button onPress={save} isPending={busy === "save"} isDisabled={!!busy || (!dirty && !isNew)}>
-            {dp ? "Guardar rascunho" : "Guardar"}
-            <Kbd className="ml-1 hidden bg-white/15 text-[10px] text-current sm:inline-flex">Ctrl S</Kbd>
-          </Button>
+          canWrite ? (
+            <Button onPress={save} isPending={busy === "save"} isDisabled={!!busy || (!dirty && !isNew)}>
+              {dp ? "Guardar rascunho" : "Guardar"}
+              <Kbd className="ml-1 hidden bg-white/15 text-[10px] text-current sm:inline-flex">Ctrl S</Kbd>
+            </Button>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-default px-3 py-1.5 text-[12.5px] text-muted">
+              <Lock size={13} /> Só leitura
+            </span>
+          )
         }
       />
 
       <div className="grid items-start gap-6 xl:grid-cols-[1fr_300px]">
         <div className="rounded-[14px] bg-surface p-6 shadow-surface">
-          {def.attributes.length === 0 ? (
-            <p className="text-sm text-muted">Este modelo ainda não tem campos.</p>
+          {restricted && canWrite ? (
+            <div className="mb-5 flex items-start gap-2.5 rounded-xl bg-surface-secondary px-3.5 py-2.5 text-[13px] text-muted">
+              <Lock size={14} className="mt-0.5 shrink-0" />
+              <span>O seu papel só deixa alterar alguns campos; os outros aparecem só para leitura.</span>
+            </div>
+          ) : null}
+          {shown.length === 0 ? (
+            <p className="text-sm text-muted">
+              {def.attributes.length === 0 ? "Este modelo ainda não tem campos." : "O seu papel não dá acesso a nenhum campo deste modelo."}
+            </p>
           ) : (
             <div className="grid gap-x-5 gap-y-6 md:grid-cols-2">
-              {def.attributes.map((a) => (
+              {shown.map((a) => (
                 <div key={a.name} className={isWide(a) ? "md:col-span-2" : undefined}>
-                  <EntryField attr={a} value={values[a.name]} onChange={set(a.name)} error={errors[a.name]} isNew={isNew} />
+                  <EntryField attr={a} value={values[a.name]} onChange={set(a.name)} error={errors[a.name]} isNew={isNew} readOnly={!editable(a.name)} />
                 </div>
               ))}
             </div>
@@ -186,7 +226,7 @@ function EntryEditor() {
         </div>
 
         <aside className="flex flex-col gap-4">
-          {dp ? (
+          {dp && (canPublish || (canWrite && status === "modified")) ? (
             <div className="rounded-[14px] bg-surface p-5 shadow-surface">
               <h2 className="text-[14px] font-semibold">Publicação</h2>
               <p className="mt-1 text-[13px] text-muted">
@@ -199,15 +239,17 @@ function EntryEditor() {
                       : "Ainda não publicado: não aparece na API pública."}
               </p>
               <div className="mt-4 flex flex-col gap-2">
-                <Button fullWidth onPress={() => act("publish")} isPending={busy === "publish"} isDisabled={isNew || !!busy || status === "published"}>
-                  <CloudUpload size={15} /> {status === "modified" ? "Publicar alterações" : "Publicar"}
-                </Button>
-                {status === "modified" ? (
+                {canPublish ? (
+                  <Button fullWidth onPress={() => act("publish")} isPending={busy === "publish"} isDisabled={isNew || !!busy || status === "published"}>
+                    <CloudUpload size={15} /> {status === "modified" ? "Publicar alterações" : "Publicar"}
+                  </Button>
+                ) : null}
+                {status === "modified" && canWrite ? (
                   <Button fullWidth variant="secondary" onPress={() => act("discard")} isPending={busy === "discard"} isDisabled={!!busy}>
                     <RotateCcw size={15} /> Descartar alterações
                   </Button>
                 ) : null}
-                {status && status !== "draft" ? (
+                {status && status !== "draft" && canPublish ? (
                   <Button fullWidth variant="tertiary" onPress={() => act("unpublish")} isPending={busy === "unpublish"} isDisabled={!!busy}>
                     <CloudOff size={15} /> Despublicar
                   </Button>
@@ -232,6 +274,10 @@ function EntryEditor() {
                   <dd title={dateTime(entry.createdAt)}>{relativeTime(entry.createdAt)}</dd>
                 </div>
                 <div className="flex justify-between gap-2">
+                  <dt className="text-muted">Criado por</dt>
+                  <dd className="truncate">{entry.createdBy ? fullName(entry.createdBy) : <span className="text-muted">—</span>}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
                   <dt className="text-muted">Actualizado</dt>
                   <dd title={dateTime(entry.updatedAt)}>{relativeTime(entry.updatedAt)}</dd>
                 </div>
@@ -239,7 +285,7 @@ function EntryEditor() {
             </div>
           ) : null}
 
-          {entry ? (
+          {entry && canDelete ? (
             <button
               type="button"
               onClick={() => setConfirmDelete(true)}

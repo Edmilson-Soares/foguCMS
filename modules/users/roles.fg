@@ -1,0 +1,204 @@
+// Papéis dos utilizadores da API e as suas permissões.
+//
+// Uma permissão é "<uid>.<acção>", por exemplo "api::article.article.find".
+// Acções: find, findOne, create, update, delete (num single type: find,
+// update, delete). Pedidos sem sessão usam o papel "public".
+//
+// As permissões ficam em memória; a cópia é substituída inteira a cada
+// alteração (B1).
+import * as errors from "../../core/errors.fg"
+import * as dbx from "../../core/db.fg"
+import { slug } from "../admin/roles.fg"
+
+export const PUBLIC = "public"
+export const AUTHENTICATED = "authenticated"
+export const COLLECTION_ACTIONS = ["find", "findOne", "create", "update", "delete"]
+export const SINGLE_ACTIONS = ["find", "update", "delete"]
+const BUILT_IN = ["public", "authenticated"]
+
+fn toRole(row) {
+    return {
+        id: row.id,
+        type: row.type,
+        name: row.name,
+        description: row.description,
+        userCount: row.user_count ?? 0,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+    }
+}
+
+fn textField(data, key, max, required, issues) {
+    const v = data[key]
+    if v == nil || (typeof(v) == "str" && v.trim() == "") {
+        if required { issues.push({ path: key, message: "obrigatório" }) }
+        return nil
+    }
+    if typeof(v) != "str" {
+        issues.push({ path: key, message: "tem de ser texto" })
+        return nil
+    }
+    const t = v.trim()
+    if len(t) > max { issues.push({ path: key, message: `no máximo ${max} caracteres` }) }
+    return t
+}
+
+// "api::article.article.find" → ["api::article.article", "find"]
+fn split(action) {
+    const parts = action.split(".")
+    if len(parts) < 2 { return nil }
+    return [parts.slice(0, len(parts) - 1).join("."), parts[len(parts) - 1]]
+}
+
+fn checkPermissions(list, schemas, issues) {
+    if typeof(list) != "list" {
+        issues.push({ path: "permissions", message: "tem de ser uma lista de acções" })
+        return nil
+    }
+    let out = []
+    for i, action in list {
+        const parts = if typeof(action) == "str" { split(action) } else { nil }
+        const schema = if parts == nil { nil } else { schemas.get(parts[0]) }
+        if schema == nil {
+            issues.push({ path: `permissions.${i}`, message: `acção desconhecida: ${action}` })
+            continue
+        }
+        const allowed = if schema.kind == "singleType" { SINGLE_ACTIONS } else { COLLECTION_ACTIONS }
+        if !allowed.contains(parts[1]) {
+            issues.push({ path: `permissions.${i}`, message: `acção desconhecida: ${action}` })
+            continue
+        }
+        if !out.contains(action) { out.push(action) }
+    }
+    return out
+}
+
+export fn create(db) {
+    // cache: { ids: { "public": id, "authenticated": id }, actions: { "<id>": [acções] } }
+    let cache = { ids: {}, actions: {} }
+
+    let load = fn() {
+        const roles = db.query("SELECT id, type FROM fogucms_up_roles")?
+        const perms = db.query("SELECT role_id, action FROM fogucms_up_permissions")?
+        let ids = {}
+        let actions = {}
+        for r in roles {
+            ids[r.type] = r.id
+            actions[str(r.id)] = []
+        }
+        for p in perms { actions[str(p.role_id)].push(p.action) }
+        cache = { ids: ids, actions: actions }
+        return nil, nil
+    }
+
+    let get = fn(id) {
+        const row = db.one("SELECT r.id, r.type, r.name, r.description, r.created_at, r.updated_at, (SELECT count(*)::int FROM fogucms_up_users u WHERE u.role_id = r.id) AS user_count FROM fogucms_up_roles r WHERE r.id = $1", [id])?
+        if row == nil { return nil, errors.notFound("papel não encontrado") }
+        let role = toRole(row)
+        const perms = db.query("SELECT action FROM fogucms_up_permissions WHERE role_id = $1 ORDER BY action", [id])?
+        role.permissions = perms.map((p) => p.action)
+        return role, nil
+    }
+
+    let writePermissions = fn(id, perms) {
+        db.run("DELETE FROM fogucms_up_permissions WHERE role_id = $1", [id])?
+        for action in perms {
+            db.run("INSERT INTO fogucms_up_permissions (role_id, action) VALUES ($1, $2)", [id, action])?
+        }
+        return nil, nil
+    }
+
+    let svc = {}
+    svc.load = load
+    svc.idOf = fn(type) { return cache.ids[type] }
+
+    // o papel `roleId` pode fazer `action` ("<uid>.<acção>")?
+    svc.allows = fn(roleId, action) {
+        const list = cache.actions[str(roleId)]
+        return list != nil && list.contains(action)
+    }
+
+    svc.list = fn() {
+        const rows = db.query("SELECT r.id, r.type, r.name, r.description, r.created_at, r.updated_at, (SELECT count(*)::int FROM fogucms_up_users u WHERE u.role_id = r.id) AS user_count FROM fogucms_up_roles r ORDER BY r.type = 'public' DESC, r.type = 'authenticated' DESC, r.created_at, r.id")?
+        return rows.map(toRole), nil
+    }
+
+    svc.get = get
+
+    svc.create = fn(data, schemas) {
+        if typeof(data) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto") }
+        let issues = []
+        const name = textField(data, "name", 60, true, issues)
+        const description = textField(data, "description", 200, false, issues) ?? ""
+        const perms = if data.permissions == nil { [] } else { checkPermissions(data.permissions, schemas, issues) }
+        if len(issues) > 0 { return nil, errors.validation("dados inválidos", issues) }
+        const id = dbx.tx(db, () => {
+            const same = db.one("SELECT EXISTS (SELECT 1 FROM fogucms_up_roles WHERE lower(name) = lower($1)) AS v", [name])?
+            if same.v { return nil, errors.validation("dados inválidos", [{ path: "name", message: "já existe um papel com este nome" }]) }
+            const base = slug(name)
+            let candidate = base
+            let n = 1
+            loop {
+                const taken = db.one("SELECT EXISTS (SELECT 1 FROM fogucms_up_roles WHERE type = $1) AS v", [candidate])?
+                if !taken.v { break }
+                n += 1
+                candidate = `${base}-${n}`
+            }
+            const row = db.one("INSERT INTO fogucms_up_roles (type, name, description) VALUES ($1, $2, $3) RETURNING id", [candidate, name, description])?
+            writePermissions(row.id, perms)?
+            return row.id, nil
+        })?
+        load()?
+        return get(id)
+    }
+
+    // { name?, description?, permissions? } — as permissões substituem as anteriores
+    svc.update = fn(id, data, schemas) {
+        if typeof(data) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto") }
+        let issues = []
+        const name = if data.has("name") { textField(data, "name", 60, true, issues) } else { nil }
+        const description = if data.has("description") { textField(data, "description", 200, false, issues) ?? "" } else { nil }
+        const perms = if data.has("permissions") { checkPermissions(data.permissions, schemas, issues) } else { nil }
+        if len(issues) > 0 { return nil, errors.validation("dados inválidos", issues) }
+        dbx.tx(db, () => {
+            const row = db.one("SELECT id FROM fogucms_up_roles WHERE id = $1 FOR UPDATE", [id])?
+            if row == nil { return nil, errors.notFound("papel não encontrado") }
+            if name != nil {
+                const clash = db.one("SELECT EXISTS (SELECT 1 FROM fogucms_up_roles WHERE lower(name) = lower($1) AND id <> $2) AS v", [name, id])?
+                if clash.v { return nil, errors.validation("dados inválidos", [{ path: "name", message: "já existe um papel com este nome" }]) }
+                db.run("UPDATE fogucms_up_roles SET name = $2, updated_at = now() WHERE id = $1", [id, name])?
+            }
+            if description != nil {
+                db.run("UPDATE fogucms_up_roles SET description = $2, updated_at = now() WHERE id = $1", [id, description])?
+            }
+            if perms != nil {
+                writePermissions(id, perms)?
+                db.run("UPDATE fogucms_up_roles SET updated_at = now() WHERE id = $1", [id])?
+            }
+            return nil, nil
+        })?
+        load()?
+        return get(id)
+    }
+
+    // os utilizadores do papel apagado passam para "authenticated"
+    svc.remove = fn(id) {
+        dbx.tx(db, () => {
+            const role = get(id)?
+            if BUILT_IN.contains(role.type) { return nil, errors.forbidden("os papéis Public e Authenticated não se apagam") }
+            db.run("UPDATE fogucms_up_users SET role_id = (SELECT id FROM fogucms_up_roles WHERE type = 'authenticated'), updated_at = now() WHERE role_id = $1", [id])?
+            db.run("DELETE FROM fogucms_up_roles WHERE id = $1", [id])?
+            return nil, nil
+        })?
+        load()?
+        return nil, nil
+    }
+
+    // um modelo foi apagado: as acções sobre ele desaparecem
+    svc.forgetSubject = fn(uid) {
+        db.run("DELETE FROM fogucms_up_permissions WHERE left(action, length($1) + 1) = $1 || '.'", [uid])?
+        return load()
+    }
+
+    return svc
+}

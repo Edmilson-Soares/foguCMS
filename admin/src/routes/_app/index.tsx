@@ -4,7 +4,7 @@ import { ArrowUpRight, Blocks, CheckCircle2, Circle, Database, FilePen, FileText
 import { Page } from "../../components/AppShell";
 import { CopyButton, EmptyState, PageHeader, Pill } from "../../components/ui";
 import { api } from "../../lib/api";
-import { isSuperAdmin } from "../../lib/session";
+import { can, isSuperAdmin } from "../../lib/session";
 
 export const Route = createFileRoute("/_app/")({
   loader: async () => {
@@ -35,9 +35,12 @@ function greeting() {
 }
 
 function Overview() {
-  const { dashboard, types } = Route.useLoaderData();
-  const { me } = Route.useRouteContext();
+  const { dashboard, types: all } = Route.useLoaderData();
+  const { me, permissions } = Route.useRouteContext();
   const builder = isSuperAdmin(me);
+  // só os modelos que o papel pode ler (o dashboard já vem filtrado pelo servidor)
+  const types = all.filter((t) => can(permissions, "read", t.uid));
+  const canCreate = types.some((t) => can(permissions, "create", t.uid));
   const { totals } = dashboard;
   const plural = new Map(types.map((t) => [t.uid, t.definition.kind === "singleType" ? t.definition.singularName : t.definition.pluralName]));
   const firstApi = types[0] ? `${api.base}/api/${plural.get(types[0].uid)}` : null;
@@ -65,12 +68,14 @@ function Overview() {
                 </Button>
               </Link>
             ) : null}
-            <Link to="/content-manager">
-              <Button>
-                <Plus size={15} />
-                Criar conteúdo
-              </Button>
-            </Link>
+            {canCreate ? (
+              <Link to="/content-manager">
+                <Button>
+                  <Plus size={15} />
+                  Criar conteúdo
+                </Button>
+              </Link>
+            ) : null}
           </>
         }
       />
@@ -179,7 +184,17 @@ function Overview() {
 
           <div className="rounded-[14px] bg-surface p-5 shadow-surface">
             <h2 className="text-[14px] font-semibold">Consumir a API</h2>
-            <p className="mt-1 text-[13px] text-muted">Conteúdo publicado, sem autenticação.</p>
+            <p className="mt-1 text-[13px] text-muted">
+              Conteúdo publicado. Quem pode ler cada modelo sem sessão define-se no papel{" "}
+              {builder ? (
+                <Link to="/settings/api-roles" className="text-foreground underline decoration-border underline-offset-2 hover:decoration-foreground">
+                  Public
+                </Link>
+              ) : (
+                "Public"
+              )}
+              .
+            </p>
             {firstApi ? (
               <div className="mt-3 flex items-center gap-1 rounded-lg bg-surface-secondary py-1 pr-1 pl-3">
                 <code className="min-w-0 flex-1 truncate font-mono text-[12px]">

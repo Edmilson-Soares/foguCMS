@@ -1,13 +1,16 @@
 import { Outlet, createFileRoute } from "@tanstack/react-router";
 import { ModelNav } from "../../components/ModelNav";
 import { api } from "../../lib/api";
+import { can } from "../../lib/session";
 
 export const Route = createFileRoute("/_app/content-manager")({
-  loader: async () => {
-    const [types, dashboard] = await Promise.all([api.contentTypes(), api.dashboard()]);
+  loader: async ({ context }) => {
+    const [all, dashboard] = await Promise.all([api.contentTypes(), api.dashboard()]);
     const counts: Record<string, number> = {};
     for (const t of dashboard.contentTypes) counts[t.uid] = t.counts.documents;
-    return { types, counts };
+    // só os modelos que o papel do administrador pode ler
+    const types = all.filter((t) => can(context.permissions, "read", t.uid));
+    return { types, counts, total: all.length };
   },
   component: ManagerLayout,
 });

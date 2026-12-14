@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Link, Outlet, getRouteApi, useNavigate, useRouter } from "@tanstack/react-router";
+import { Link, Outlet, getRouteApi, useNavigate, useRouter, useRouterState } from "@tanstack/react-router";
 import { Dropdown, Tooltip, toast } from "@heroui/react";
 import {
   Blocks,
@@ -20,12 +20,12 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { api, setToken } from "../lib/api";
-import { fullName, isSuperAdmin, ROLE_META } from "../lib/session";
+import { fullName, isSuperAdmin, roleMeta } from "../lib/session";
 import { applyTheme, currentTheme, type Theme } from "../lib/theme";
 import { Logo } from "./ui";
 import { UserAvatar } from "./ui-account";
 
-type To = "/" | "/content-manager" | "/content-types" | "/settings";
+type To = "/" | "/content-manager" | "/content-types" | "/settings" | "/settings/end-users" | "/settings/roles";
 
 interface NavItem {
   to?: To;
@@ -33,7 +33,12 @@ interface NavItem {
   icon: LucideIcon;
   phase?: number;
   superAdmin?: boolean;
+  // caminhos que contam como esta secção (por omissão, `to` e o que está abaixo)
+  match?: (path: string) => boolean;
 }
+
+const ACCESS_PATHS = ["/settings/end-users", "/settings/roles", "/settings/api-roles"];
+const under = (path: string, base: string) => path === base || path.startsWith(base + "/");
 
 const GROUPS: { title: string; items: NavItem[] }[] = [
   {
@@ -56,9 +61,15 @@ const GROUPS: { title: string; items: NavItem[] }[] = [
   {
     title: "Administração",
     items: [
-      { to: "/settings", label: "Definições", icon: Settings },
-      { label: "Utilizadores da API", icon: Users, phase: 3 },
-      { label: "Papéis e permissões", icon: ShieldCheck, phase: 3 },
+      { to: "/settings", label: "Definições", icon: Settings, match: (p) => under(p, "/settings") && !ACCESS_PATHS.some((a) => under(p, a)) },
+      { to: "/settings/end-users", label: "Utilizadores da API", icon: Users, superAdmin: true },
+      {
+        to: "/settings/roles",
+        label: "Papéis e permissões",
+        icon: ShieldCheck,
+        superAdmin: true,
+        match: (p) => under(p, "/settings/roles") || under(p, "/settings/api-roles"),
+      },
     ],
   },
 ];
@@ -67,6 +78,7 @@ const app = getRouteApi("/_app");
 
 function NavLink({ item }: { item: NavItem }) {
   const Icon = item.icon;
+  const path = useRouterState({ select: (s) => s.location.pathname });
   const base = "group flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] transition-colors";
   if (!item.to) {
     return (
@@ -82,12 +94,12 @@ function NavLink({ item }: { item: NavItem }) {
       </Tooltip>
     );
   }
+  const active = item.match ? item.match(path) : item.to === "/" ? path === "/" : under(path, item.to);
   return (
     <Link
       to={item.to}
-      activeOptions={{ exact: item.to === "/" }}
-      className={`${base} text-foreground/70 hover:bg-default/70 hover:text-foreground`}
-      activeProps={{ className: "!bg-surface !text-foreground font-medium shadow-surface [&>svg]:text-ember-500" }}
+      aria-current={active ? "page" : undefined}
+      className={`${base} ${active ? "bg-surface font-medium text-foreground shadow-surface [&>svg]:text-ember-500" : "text-foreground/70 hover:bg-default/70 hover:text-foreground"}`}
     >
       <Icon size={16} />
       <span className="truncate">{item.label}</span>
@@ -132,7 +144,7 @@ function UserMenu() {
         <UserAvatar user={me} size={32} />
         <span className="min-w-0 flex-1">
           <span className="block truncate text-[13.5px] font-medium">{fullName(me) || "Administrador"}</span>
-          <span className="block truncate text-[11.5px] font-normal text-muted">{me.service ? "Token de serviço" : ROLE_META[me.role].label}</span>
+          <span className="block truncate text-[11.5px] font-normal text-muted">{me.service ? "Token de serviço" : roleMeta(me.role, me.roleName).label}</span>
         </span>
         <ChevronsUpDown size={14} className="text-muted" />
       </Dropdown.Trigger>

@@ -87,10 +87,13 @@ export function SwitchRow({
         <div className="text-[13.5px] font-medium">{label}</div>
         {description ? <div className="text-[12.5px] text-muted">{description}</div> : null}
       </div>
-      <Switch isSelected={isSelected} onChange={onChange} isDisabled={isDisabled} aria-label={label}>
-        <Switch.Control>
-          <Switch.Thumb />
-        </Switch.Control>
+      <Switch isSelected={isSelected} onChange={onChange} isDisabled={isDisabled}>
+        {/* Switch.Content cria o botão acessível (sem ele não há foco nem teclado) */}
+        <Switch.Content aria-label={label}>
+          <Switch.Control>
+            <Switch.Thumb />
+          </Switch.Control>
+        </Switch.Content>
       </Switch>
     </div>
   );

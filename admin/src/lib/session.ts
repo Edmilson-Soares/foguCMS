@@ -1,6 +1,7 @@
-import type { AdminUser, Role } from "./types";
+import type { AdminAction, AdminUser, MyPermissions, Permission, Role } from "./types";
 
-export const ROLE_META: Record<Role, { label: string; description: string; tone: string }> = {
+// papéis de origem; os papéis criados em Definições → Papéis usam CUSTOM_ROLE
+export const ROLE_META: Record<string, { label: string; description: string; tone: string }> = {
   "super-admin": {
     label: "Super admin",
     description: "Tudo: modelos, administradores e definições.",
@@ -13,10 +14,45 @@ export const ROLE_META: Record<Role, { label: string; description: string; tone:
   },
   author: {
     label: "Autor",
-    description: "Escreve conteúdo. Permissões finas na fase 3.",
+    description: "Cria conteúdo e gere só o seu. Não publica.",
     tone: "bg-violet-500/12 text-violet-700 dark:text-violet-300",
   },
 };
+
+export const CUSTOM_ROLE_TONE = "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300";
+
+// rótulo e cor de um papel; `name` vem da API para papéis personalizados
+export function roleMeta(role: Role, name?: string) {
+  return ROLE_META[role] ?? { label: name ?? role, description: "Papel personalizado.", tone: CUSTOM_ROLE_TONE };
+}
+
+// ---------------------------------------------------------------- permissões
+
+export interface Rule {
+  fields: string[] | null;
+  ownOnly: boolean;
+}
+
+const FULL: Rule = { fields: null, ownOnly: false };
+
+// a regra que deixa fazer `action` no modelo `uid` (igual ao servidor: a
+// permissão do modelo concreto sobrepõe-se à de "*"), ou null
+export function can(perms: MyPermissions | null | undefined, action: AdminAction, uid: string): Rule | null {
+  if (!perms) return null;
+  if (perms.superAdmin) return FULL;
+  let wildcard: Permission | undefined;
+  for (const p of perms.permissions) {
+    if (p.action !== action) continue;
+    if (p.subject === uid) return { fields: p.fields, ownOnly: p.ownOnly };
+    if (p.subject === "*") wildcard = p;
+  }
+  return wildcard ? { fields: wildcard.fields, ownOnly: wildcard.ownOnly } : null;
+}
+
+// o campo `name` está coberto pela regra?
+export function covers(rule: Rule | null, name: string) {
+  return rule !== null && (rule.fields === null || rule.fields.includes(name));
+}
 
 export function fullName(u: Pick<AdminUser, "firstname" | "lastname">) {
   return [u.firstname, u.lastname].filter(Boolean).join(" ");

@@ -1,6 +1,6 @@
 import { Link, createFileRoute, getRouteApi } from "@tanstack/react-router";
 import { Button } from "@heroui/react";
-import { Blocks, FileText } from "lucide-react";
+import { Blocks, FileText, Lock } from "lucide-react";
 import { Page } from "../../../components/AppShell";
 import { EmptyState } from "../../../components/ui";
 import { isSuperAdmin } from "../../../lib/session";
@@ -13,12 +13,18 @@ export const Route = createFileRoute("/_app/content-manager/")({
 });
 
 function ManagerIndex() {
-  const { types } = parent.useLoaderData();
+  const { types, total } = parent.useLoaderData();
   const { me } = app.useRouteContext();
   return (
     <Page>
       <div className="pt-16">
-        {types.length === 0 ? (
+        {types.length === 0 && total > 0 ? (
+          <EmptyState
+            icon={Lock}
+            title="Sem acesso a conteúdos"
+            description="O seu papel ainda não dá acesso a nenhum modelo. Peça a um super admin que lhe atribua permissões."
+          />
+        ) : types.length === 0 ? (
           <EmptyState
             icon={Blocks}
             title="Ainda não há modelos"

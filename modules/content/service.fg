@@ -41,13 +41,14 @@ fn columnsOf(schema, alias) {
     return cols.map((c) => `${alias}.${q(c)}`).join(", ")
 }
 
-// linha → entrada da API
-fn toEntry(schema, row, ctx, fields) {
+// linha → entrada da API. `allow`: atributos que o leitor pode ver (nil = todos)
+fn toEntry(schema, row, ctx, fields, allow = nil) {
     let e = { id: row.id, documentId: row.document_id }
     for a in schema.attributes {
         if a.type == "relation" || a.type == "password" { continue }
         if a.private && !ctx.admin { continue }
         if fields != nil && !fields.has(a.name) { continue }
+        if allow != nil && !allow.contains(a.name) { continue }
         e[a.name] = row[a.column]
     }
     e.createdAt = row.created_at
@@ -58,7 +59,21 @@ fn toEntry(schema, row, ctx, fields) {
     } else if ctx.admin {
         e.status = if row.published_at != nil { "published" } else { "draft" }
     }
+    if ctx.admin && row.has("__cb_id") {
+        e.createdBy = nil
+        if row.__cb_id != nil { e.createdBy = { id: row.__cb_id, firstname: row.__cb_first, lastname: row.__cb_last } }
+    }
     return e
+}
+
+// atributos visíveis de um modelo para quem lê: nil = todos; [] = nenhum
+// (ctx.access(uid) devolve a regra de leitura do administrador, ou nil)
+fn visible(ctx, uid) {
+    if ctx.access == nil { return nil }
+    const access = ctx.access
+    const rule = access(uid)
+    if rule == nil { return [] }
+    return rule.fields
 }
 
 fn group(rows, key) {
@@ -86,7 +101,9 @@ export fn create(db, schemas, bus) {
             const r = a.relation
             const target = schemas.get(r.target)
             const subFields = query.fields(target, sub.fields, ctx.admin)?
-            const subPop = query.populate(target, sub.populate, ctx.admin, depth + 1)?
+            const allow = visible(ctx, target.uid)
+            // sem leitura do modelo relacionado: só id e documentId, sem descer mais
+            const subPop = if allow != nil && len(allow) == 0 { {} } else { query.populate(target, sub.populate, ctx.admin, depth + 1)? }
             let b = query.builder()
             const s = "s0"
             const st = query.statusCond(target, s, ctx.status)
@@ -117,7 +134,7 @@ export fn create(db, schemas, bus) {
             }
             let found = []
             if len(owners) > 0 { found = db.query(sql, b.params())? }
-            let foundEntries = found.map((x) => toEntry(target, x, ctx, subFields))
+            let foundEntries = found.map((x) => toEntry(target, x, ctx, subFields, allow))
             populateRows(target, found, foundEntries, subPop, ctx, depth + 1)?
             let byOwner = {}
             for i, x in found {
@@ -138,20 +155,37 @@ export fn create(db, schemas, bus) {
         return nil, nil
     }
 
-    // ctx: { admin: bool, status: "published" | "draft" }
+    // ctx: { admin: bool, status: "published" | "draft", defaultPageSize?,
+    //        ownerId?: só documentos criados por este administrador,
+    //        access?: fn(uid) → regra de leitura (campos visíveis) }
     svc.find = fn(schema, params, ctx) {
         let b = query.builder()
         const t = "t0"
-        const where = [query.statusCond(schema, t, ctx.status), query.filters(b, schema, t, params.filters, { registry: schemas, status: ctx.status, admin: ctx.admin })?]
+        let where = [query.statusCond(schema, t, ctx.status), query.filters(b, schema, t, params.filters, { registry: schemas, status: ctx.status, admin: ctx.admin })?]
+        if ctx.ownerId != nil {
+            where.push(`${t}.document_id IN (SELECT document_id FROM fogucms_documents WHERE created_by_id = ${b.add(ctx.ownerId)})`)
+        }
         const order = query.sort(schema, t, params.sort, ctx.admin)?
         const page = query.pagination(params.pagination, ctx.defaultPageSize)?
         const fields = query.fields(schema, params.fields, ctx.admin)?
-        const pop = query.populate(schema, params.populate, ctx.admin)?
+        const allow = visible(ctx, schema.uid)
+        let pop = query.populate(schema, params.populate, ctx.admin)?
+        if allow != nil {
+            let kept = {}
+            for name, sub in pop {
+                if allow.contains(name) { kept[name] = sub }
+            }
+            pop = kept
+        }
         let columns = columnsOf(schema, t)
         let join = ""
         if ctx.admin && schema.draftAndPublish && ctx.status == "draft" {
-            columns = columnsOf(schema, t) + ", p.updated_at AS __published_updated_at"
+            columns = columns + ", p.updated_at AS __published_updated_at"
             join = ` LEFT JOIN ${q(schema.table)} p ON p.document_id = ${t}.document_id AND p.published_at IS NOT NULL`
+        }
+        if ctx.admin {
+            columns = columns + ", d.created_by_id AS __cb_id, cu.firstname AS __cb_first, cu.lastname AS __cb_last"
+            join = join + ` LEFT JOIN fogucms_documents d ON d.document_id = ${t}.document_id LEFT JOIN fogucms_admin_users cu ON cu.id = d.created_by_id`
         }
         const cond = where.join(" AND ")
         const rows = db.query(`SELECT ${columns} FROM ${q(schema.table)} ${t}${join} WHERE ${cond} ORDER BY ${order} LIMIT ${page.limit} OFFSET ${page.offset}`, b.params())?
@@ -159,8 +193,8 @@ export fn create(db, schemas, bus) {
         if page.withCount {
             total = db.one(`SELECT count(*)::int AS n FROM ${q(schema.table)} ${t} WHERE ${cond}`, b.params())?.n
         }
-        let entries = rows.map((r) => toEntry(schema, r, ctx, fields))
-        populateRows(schema, rows, entries, pop, { registry: schemas, status: ctx.status, admin: ctx.admin }, 0)?
+        let entries = rows.map((r) => toEntry(schema, r, ctx, fields, allow))
+        populateRows(schema, rows, entries, pop, { registry: schemas, status: ctx.status, admin: ctx.admin, access: ctx.access }, 0)?
         return { data: entries, meta: { pagination: query.meta(page, total) } }, nil
     }
 
@@ -172,6 +206,15 @@ export fn create(db, schemas, bus) {
         p.sort = nil
         const r = svc.find(schema, p, ctx)?
         return if len(r.data) > 0 { r.data[0] } else { nil }, nil
+    }
+
+    // administrador que criou o documento (nil: ninguém, ou o token de serviço);
+    // erro 404 se o documento não for deste modelo
+    svc.ownerOf = fn(schema, documentId) {
+        if !query.isUuid(documentId) { return nil, errors.notFound("documento não encontrado") }
+        const r = db.one("SELECT uid, created_by_id FROM fogucms_documents WHERE document_id = $1", [documentId])?
+        if r == nil || r.uid != schema.uid { return nil, errors.notFound("documento não encontrado") }
+        return r.created_by_id, nil
     }
 
     // o documento de um single type, se existir
@@ -342,7 +385,7 @@ export fn create(db, schemas, bus) {
         return input, nil
     }
 
-    // opts: { publish: bool }
+    // opts: { publish: bool, actorId: id do administrador que cria }
     svc.create = fn(schema, data, opts = {}) {
         if schema.kind == "singleType" {
             const existing = svc.singleDocument(schema)?
@@ -351,7 +394,7 @@ export fn create(db, schemas, bus) {
         const input = validated(schema, data, "create")?
         const documentId = crypto.uuidv7()
         const [_v, e] = dbx.tx(db, fn() {
-            db.run("INSERT INTO fogucms_documents (document_id, uid) VALUES ($1, $2)", [documentId, schema.uid])?
+            db.run("INSERT INTO fogucms_documents (document_id, uid, created_by_id, updated_by_id) VALUES ($1, $2, $3, $3)", [documentId, schema.uid, opts.actorId])?
             const bad = checkTargets(schema, input.relations)
             if bad != nil { return nil, bad }
             const id = insertRow(schema, documentId, input.values, input.relations, !schema.draftAndPublish)?
@@ -379,6 +422,9 @@ export fn create(db, schemas, bus) {
             const bad = checkTargets(schema, input.relations)
             if bad != nil { return nil, bad }
             updateRow(schema, row.id, input.values, input.relations)?
+            if opts.actorId != nil {
+                db.run("UPDATE fogucms_documents SET updated_by_id = $2 WHERE document_id = $1", [documentId, opts.actorId])?
+            }
             if !schema.draftAndPublish {
                 const fresh = db.one(`SELECT ${columnsOf(schema, "r")} FROM ${q(schema.table)} r WHERE r.id = $1`, [row.id])?
                 const missing = validate.required(schema, fresh)
@@ -454,10 +500,11 @@ export fn create(db, schemas, bus) {
         return documentId, nil
     }
 
-    // contagens para o painel
-    svc.counts = fn(schema) {
-        const r = db.one(`SELECT count(*) FILTER (WHERE published_at IS NULL)::int AS drafts, count(*) FILTER (WHERE published_at IS NOT NULL)::int AS published, count(DISTINCT document_id)::int AS documents FROM ${q(schema.table)}`)?
-        return r, nil
+    // contagens para o painel; ownerId: só documentos deste administrador
+    svc.counts = fn(schema, ownerId = nil) {
+        const base = `SELECT count(*) FILTER (WHERE published_at IS NULL)::int AS drafts, count(*) FILTER (WHERE published_at IS NOT NULL)::int AS published, count(DISTINCT document_id)::int AS documents FROM ${q(schema.table)}`
+        if ownerId == nil { return db.one(base) }
+        return db.one(base + " WHERE document_id IN (SELECT document_id FROM fogucms_documents WHERE created_by_id = $1)", [ownerId])
     }
 
     return svc

@@ -9,20 +9,34 @@ import * as auth from "../api/auth.fg"
 import * as adminUsers from "../modules/admin/users.fg"
 import * as adminSessions from "../modules/admin/sessions.fg"
 import * as adminSettings from "../modules/admin/settings.fg"
+import * as adminRoles from "../modules/admin/roles.fg"
+import * as upUsers from "../modules/users/users.fg"
+import * as upRoles from "../modules/users/roles.fg"
 
-// administradores, sessões e definições (fase 2)
+// administradores, sessões, papéis e definições (fases 2 e 3)
 export fn services(cfg, db) {
     const users = adminUsers.create(db)
     const sessions = adminSessions.create(db)
     let settings = adminSettings.create(db)
     settings.load()?
-    return { users: users, sessions: sessions, settings: settings, auth: auth.create(cfg, sessions) }, nil
+    let roles = adminRoles.create(db)
+    roles.load()?
+    return { users: users, sessions: sessions, settings: settings, roles: roles, auth: auth.create(cfg, sessions) }, nil
+}
+
+// utilizadores da API (fase 3)
+export fn endUserServices(db) {
+    let roles = upRoles.create(db)
+    roles.load()?
+    return { users: upUsers.create(db), sessions: adminSessions.create(db, upUsers.sessionKind()), roles: roles }, nil
 }
 
 // state: { ready: bool }
 export fn build(cfg, db, schemas, docs, state) {
     const [admins, ae] = services(cfg, db)
     if ae != nil { panic(`não consegui carregar as definições: ${ae.message}`) }
+    const [endUsers, ue] = endUserServices(db)
+    if ue != nil { panic(`não consegui carregar os papéis da API: ${ue.message}`) }
     let app = web.app()
     app.use(web.securityHeaders())
     if len(cfg.corsOrigins) > 0 {
@@ -49,8 +63,8 @@ export fn build(cfg, db, schemas, docs, state) {
         return web.json({ status: if ready { "ready" } else { "not_ready" } }, { status: if ready { 200 } else { 503 } })
     })
 
-    rest.mount(app, cfg, schemas, docs, admins)
-    admin.mount(app, cfg, schemas, docs, admins)
+    rest.mount(app, cfg, schemas, docs, admins, endUsers)
+    admin.mount(app, cfg, schemas, docs, admins, endUsers)
 
     app.all("*", (ctx) => http.fail(ctx, errors.notFound()))
     app.onError((ctx, e) => {

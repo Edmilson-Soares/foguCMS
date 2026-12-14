@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { createFileRoute, useRouter } from "@tanstack/react-router";
+import { Link, createFileRoute, useRouter } from "@tanstack/react-router";
 import { Button, Description, FieldError, Input, Label, TextField, toast } from "@heroui/react";
 import { Lock } from "lucide-react";
 import { Page } from "../../../components/AppShell";
+import { SwitchRow } from "../../../components/fields";
 import { CopyButton, PageHeader, Section } from "../../../components/ui";
 import { api } from "../../../lib/api";
 import { describe, fieldErrors } from "../../../lib/errors";
@@ -18,9 +19,10 @@ function GeneralSettings() {
   const canEdit = isSuperAdmin(me);
   const [name, setName] = useState(settings.projectName);
   const [pageSize, setPageSize] = useState(String(settings.defaultPageSize));
+  const [allowRegister, setAllowRegister] = useState(settings.allowRegister);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [pending, setPending] = useState(false);
-  const dirty = name !== settings.projectName || pageSize !== String(settings.defaultPageSize);
+  const dirty = name !== settings.projectName || pageSize !== String(settings.defaultPageSize) || allowRegister !== settings.allowRegister;
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -32,7 +34,7 @@ function GeneralSettings() {
     setPending(true);
     setErrors({});
     try {
-      await api.updateSettings({ projectName: name.trim(), defaultPageSize: size });
+      await api.updateSettings({ projectName: name.trim(), defaultPageSize: size, allowRegister });
       toast.success("Definições guardadas");
       await router.invalidate();
     } catch (err) {
@@ -81,6 +83,31 @@ function GeneralSettings() {
           </div>
         </Section>
 
+        <Section title="Utilizadores da API" description="Contas finais que usam a API pública com sessão.">
+          <div className="-my-3">
+            <SwitchRow
+              label="Permitir registo público"
+              description="Qualquer pessoa pode criar conta em POST /api/auth/local/register e fica com o papel Authenticated."
+              isSelected={allowRegister}
+              onChange={setAllowRegister}
+              isDisabled={!canEdit}
+            />
+          </div>
+          {canEdit ? (
+            <p className="mt-3 border-t border-separator pt-3 text-[12.5px] text-muted">
+              Gerir{" "}
+              <Link to="/settings/end-users" className="text-foreground/80 underline underline-offset-2 hover:text-foreground">
+                utilizadores
+              </Link>{" "}
+              e{" "}
+              <Link to="/settings/api-roles" className="text-foreground/80 underline underline-offset-2 hover:text-foreground">
+                papéis da API
+              </Link>
+              .
+            </p>
+          ) : null}
+        </Section>
+
         {canEdit ? (
           <div className="flex justify-end gap-2">
             <Button
@@ -89,6 +116,7 @@ function GeneralSettings() {
               onPress={() => {
                 setName(settings.projectName);
                 setPageSize(String(settings.defaultPageSize));
+                setAllowRegister(settings.allowRegister);
                 setErrors({});
               }}
             >

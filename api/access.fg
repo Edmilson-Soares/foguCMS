@@ -1,0 +1,150 @@
+// Papéis e permissões (fase 3), na API de administração.
+//
+// Qualquer administrador
+//   GET    /admin/users/me/permissions        { superAdmin, permissions: [{ action, subject, fields, ownOnly }] }
+// Super-admin: papéis do painel
+//   GET    /admin/roles                       GET /admin/roles/:code
+//   POST   /admin/roles                       { data: { name, description, permissions } }
+//   PUT    /admin/roles/:code                 DELETE /admin/roles/:code
+// Super-admin: utilizadores da API e os seus papéis
+//   GET    /admin/end-users?page&pageSize&q&role
+//   POST   /admin/end-users                   { data: { username, email, password, role, blocked, confirmed } }
+//   GET    /admin/end-users/:id               PUT /admin/end-users/:id     DELETE /admin/end-users/:id
+//   GET    /admin/end-user-roles              GET /admin/end-user-roles/:id
+//   POST   /admin/end-user-roles              { data: { name, description, permissions: ["<uid>.<acção>"] } }
+//   PUT    /admin/end-user-roles/:id          DELETE /admin/end-user-roles/:id
+import regex from "fogu:regex"
+import * as errors from "../core/errors.fg"
+import * as http from "./http.fg"
+import { requireSuperAdmin } from "./auth.fg"
+
+const DIGITS = regex.compile("^[0-9]{1,18}$")?
+
+fn idParam(ctx) {
+    const v = ctx.params.id
+    if typeof(v) != "str" || !DIGITS.test(v) { return nil, errors.notFound() }
+    return int(v)?, nil
+}
+
+fn positive(v, fallback, max) {
+    if typeof(v) != "str" || !DIGITS.test(v) { return fallback }
+    const [n, e] = int(v)
+    if e != nil || n < 1 { return fallback }
+    return if n > max { max } else { n }
+}
+
+export fn mount(r, schemas, admins, endUsers) {
+    const roles = admins.roles
+    const upUsers = endUsers.users
+    const upRoles = endUsers.roles
+
+    r.get("/users/me/permissions", http.handle((ctx) => {
+        return http.ok(roles.describe(ctx.admin)), nil
+    }))
+
+    // ---------------------------------------------------------- papéis do painel
+
+    r.get("/roles", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        return http.ok(roles.list()?), nil
+    }))
+
+    r.get("/roles/:code", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        return http.ok(roles.get(ctx.params.code)?), nil
+    }))
+
+    r.post("/roles", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const data = http.data(ctx)?
+        return http.ok(roles.create(data, schemas)?, nil, 201), nil
+    }))
+
+    r.put("/roles/:code", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const data = http.data(ctx)?
+        return http.ok(roles.update(ctx.params.code, data, schemas)?), nil
+    }))
+
+    r.delete("/roles/:code", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        roles.remove(ctx.params.code)?
+        return nil, nil
+    }))
+
+    // ---------------------------------------------------------- utilizadores da API
+
+    r.get("/end-users", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const role = if typeof(ctx.query.role) == "str" && DIGITS.test(ctx.query.role) { int(ctx.query.role)? } else { nil }
+        const res = upUsers.list({
+            page: positive(ctx.query.page, 1, 100000),
+            pageSize: positive(ctx.query.pageSize, 25, 100),
+            q: ctx.query.q,
+            role: role,
+        })?
+        return http.ok(res.data, res.meta), nil
+    }))
+
+    r.post("/end-users", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const data = http.data(ctx)?
+        return http.ok(upUsers.create(data, upRoles.idOf("authenticated"))?, nil, 201), nil
+    }))
+
+    r.get("/end-users/:id", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const id = idParam(ctx)?
+        return http.ok(upUsers.get(id)?), nil
+    }))
+
+    r.put("/end-users/:id", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const id = idParam(ctx)?
+        const data = http.data(ctx)?
+        const user = upUsers.update(id, data)?
+        // bloquear ou mudar a password termina as sessões da conta
+        if data.has("password") || data.blocked == true { endUsers.sessions.revokeAll(id)? }
+        return http.ok(user), nil
+    }))
+
+    r.delete("/end-users/:id", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const id = idParam(ctx)?
+        upUsers.remove(id)?
+        return nil, nil
+    }))
+
+    // ---------------------------------------------------------- papéis da API
+
+    r.get("/end-user-roles", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        return http.ok(upRoles.list()?), nil
+    }))
+
+    r.get("/end-user-roles/:id", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const id = idParam(ctx)?
+        return http.ok(upRoles.get(id)?), nil
+    }))
+
+    r.post("/end-user-roles", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const data = http.data(ctx)?
+        return http.ok(upRoles.create(data, schemas)?, nil, 201), nil
+    }))
+
+    r.put("/end-user-roles/:id", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const id = idParam(ctx)?
+        const data = http.data(ctx)?
+        return http.ok(upRoles.update(id, data, schemas)?), nil
+    }))
+
+    r.delete("/end-user-roles/:id", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const id = idParam(ctx)?
+        upRoles.remove(id)?
+        return nil, nil
+    }))
+}

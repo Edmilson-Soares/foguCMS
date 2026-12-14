@@ -7,12 +7,23 @@
 //   PUT    /api/articles/:documentId
 //   DELETE /api/articles/:documentId
 //
-// Lê a versão publicada; ?status=draft e as escritas exigem um administrador
-// autenticado ou o token de serviço (até ao RBAC da fase 3).
+// Cada pedido é de alguém:
+//   sem token          papel "public" dos utilizadores da API
+//   Bearer fcu_…       utilizador da API: o papel dele
+//   Bearer fcs_… / token de serviço   administrador: as permissões do seu papel
+// As acções são find, findOne, create, update e delete; para um administrador
+// correspondem a read, create, update e delete (e publish com ?status=published).
+//
+// Lê a versão publicada; ?status=draft é só para administradores.
 // ?status=published numa escrita publica.
 import web from "fogu:web"
 import * as errors from "../core/errors.fg"
 import * as http from "./http.fg"
+import * as account from "./users.fg"
+import { bearer } from "./auth.fg"
+
+const ADMIN_ACTION = { find: "read", findOne: "read", create: "create", update: "update", delete: "delete" }
+const VERB = { find: "ler", findOne: "ler", create: "criar", update: "alterar", delete: "apagar" }
 
 fn statusOf(p) {
     const s = p.status ?? "published"
@@ -20,8 +31,19 @@ fn statusOf(p) {
     return s, nil
 }
 
-export fn mount(app, cfg, schemas, docs, admins) {
+// só os campos que a regra cobre (nil = todos)
+fn pick(data, rule) {
+    if rule.fields == nil { return data }
+    let out = {}
+    for k, v in data {
+        if rule.fields.contains(k) { out[k] = v }
+    }
+    return out
+}
+
+export fn mount(app, cfg, schemas, docs, admins, endUsers) {
     let router = web.router()
+    account.mount(router, admins, endUsers)
 
     let resolve = fn(ctx, kind) {
         const schema = schemas.byRoute(ctx.params.name)
@@ -29,31 +51,85 @@ export fn mount(app, cfg, schemas, docs, admins) {
         return schema, nil
     }
 
-    let readCtx = fn(ctx, p) {
-        const status = statusOf(p)?
-        if status == "draft" {
-            const who = admins.auth.principal(ctx)?
-            if who == nil { return nil, errors.unauthorized("ver rascunhos exige autenticação") }
+    // quem faz o pedido: { kind: "public" | "user" | "admin", user?, roleId? }
+    let caller = fn(ctx) {
+        const token = bearer(ctx)
+        if token == nil { return { kind: "public", roleId: endUsers.roles.idOf("public") }, nil }
+        if token.starts_with("fcu_") {
+            const s = endUsers.sessions.resolve(token)?
+            if s == nil { return nil, errors.unauthorized("sessão inválida ou expirada") }
+            return { kind: "user", user: s.user, roleId: s.user.role.id }, nil
         }
-        return { admin: false, status: status, defaultPageSize: admins.settings.get().defaultPageSize }, nil
+        const p = admins.auth.principal(ctx)?
+        if p == nil { return nil, errors.unauthorized("sessão inválida ou expirada") }
+        return { kind: "admin", user: p.user }, nil
     }
 
-    let writeGuard = fn(ctx) {
-        const [who, e] = admins.auth.principal(ctx)
-        if e != nil { return e }
-        if who == nil { return errors.unauthorized() }
-        return nil
+    // a regra que deixa `c` fazer `action` em `schema`, ou 403
+    let allow = fn(c, action, schema) {
+        if c.kind == "admin" {
+            const rule = admins.roles.allow(c.user, ADMIN_ACTION[action], schema.uid)
+            if rule != nil { return rule, nil }
+        } else if endUsers.roles.allows(c.roleId, `${schema.uid}.${action}`) {
+            return { fields: nil, ownOnly: false }, nil
+        }
+        return nil, errors.forbidden(`sem permissão para ${VERB[action]} ${schema.displayName}`)
     }
 
-    let reply = fn(schema, documentId, p, status) {
-        const entry = docs.findOne(schema, documentId, { populate: p.populate, fields: p.fields }, { admin: false, status: status })?
-        return http.ok(entry), nil
+    // permissões de leitura dos modelos relacionados (populate)
+    let accessOf = fn(c) {
+        if c.kind == "admin" {
+            if c.user.role == "super-admin" { return nil }
+            const user = c.user
+            return (uid) => admins.roles.allow(user, "read", uid)
+        }
+        const roleId = c.roleId
+        return fn(uid) {
+            if endUsers.roles.allows(roleId, `${uid}.find`) { return { fields: nil, ownOnly: false } }
+            return nil
+        }
     }
+
+    let readCtx = fn(ctx, c, action, schema, p) {
+        const status = statusOf(p)?
+        if status == "draft" && c.kind != "admin" {
+            if c.kind == "public" { return nil, errors.unauthorized("ver rascunhos exige autenticação") }
+            return nil, errors.forbidden("só os administradores veem rascunhos")
+        }
+        const rule = allow(c, action, schema)?
+        const owner = if rule.ownOnly { c.user.id } else { nil }
+        return { admin: false, status: status, defaultPageSize: admins.settings.get().defaultPageSize, ownerId: owner, access: accessOf(c) }, nil
+    }
+
+    // escrita: permissão da acção, de publicar (se pedido) e do dono do documento
+    let writeRule = fn(c, action, schema, p, documentId) {
+        const rule = allow(c, action, schema)?
+        if c.kind == "admin" && p.status == "published" && schema.draftAndPublish {
+            if admins.roles.allow(c.user, "publish", schema.uid) == nil {
+                return nil, errors.forbidden(`sem permissão para publicar ${schema.displayName}`)
+            }
+        }
+        if rule.ownOnly && documentId != nil {
+            const owner = docs.ownerOf(schema, documentId)?
+            if owner != c.user.id { return nil, errors.forbidden("só pode alterar documentos que criou") }
+        }
+        return rule, nil
+    }
+
+    let actorOf = fn(c) { return if c.kind == "admin" { c.user.id } else { nil } }
+
+    let reply = fn(c, schema, documentId, p, status, code) {
+        const entry = docs.findOne(schema, documentId, { populate: p.populate, fields: p.fields }, { admin: false, status: status, access: accessOf(c) })?
+        return http.ok(entry, nil, code), nil
+    }
+
+    let viewAfter = fn(schema, publish) { return if publish || !schema.draftAndPublish { "published" } else { "draft" } }
 
     router.get("/:name", http.handle((ctx) => {
         const schema = resolve(ctx, nil)?
         const p = http.params(ctx)?
-        const rc = readCtx(ctx, p)?
+        const c = caller(ctx)?
+        const rc = readCtx(ctx, c, "find", schema, p)?
         if schema.kind == "singleType" {
             const id = docs.singleDocument(schema)?
             const entry = if id == nil { nil } else { docs.findOne(schema, id, p, rc)? }
@@ -67,71 +143,70 @@ export fn mount(app, cfg, schemas, docs, admins) {
     router.get("/:name/:documentId", http.handle((ctx) => {
         const schema = resolve(ctx, "collectionType")?
         const p = http.params(ctx)?
-        const rc = readCtx(ctx, p)?
+        const c = caller(ctx)?
+        const rc = readCtx(ctx, c, "findOne", schema, p)?
         const entry = docs.findOne(schema, ctx.params.documentId, p, rc)?
         if entry == nil { return nil, errors.notFound() }
         return http.ok(entry), nil
     }))
 
     router.post("/:name", http.handle((ctx) => {
-        const bad = writeGuard(ctx)
-        if bad != nil { return nil, bad }
         const schema = resolve(ctx, "collectionType")?
+        const c = caller(ctx)?
         const p = http.params(ctx)?
         statusOf(p)?
+        const rule = writeRule(c, "create", schema, p, nil)?
         const data = http.data(ctx)?
         const publish = p.status == "published"
-        const id = docs.create(schema, data, { publish: publish })?
-        const view = if publish || !schema.draftAndPublish { "published" } else { "draft" }
-        const entry = docs.findOne(schema, id, { populate: p.populate, fields: p.fields }, { admin: false, status: view })?
-        return http.ok(entry, nil, 201), nil
+        const id = docs.create(schema, pick(data, rule), { publish: publish, actorId: actorOf(c) })?
+        return reply(c, schema, id, p, viewAfter(schema, publish), 201)
     }))
 
-    let update = fn(ctx, schema, documentId) {
+    let update = fn(ctx, c, schema, documentId) {
         const p = http.params(ctx)?
         statusOf(p)?
+        const rule = writeRule(c, "update", schema, p, documentId)?
         const data = http.data(ctx)?
         const publish = p.status == "published"
-        docs.update(schema, documentId, data, { publish: publish })?
-        const view = if publish || !schema.draftAndPublish { "published" } else { "draft" }
-        return reply(schema, documentId, p, view)
+        docs.update(schema, documentId, pick(data, rule), { publish: publish, actorId: actorOf(c) })?
+        return reply(c, schema, documentId, p, viewAfter(schema, publish), 200)
     }
 
     router.put("/:name/:documentId", http.handle((ctx) => {
-        const bad = writeGuard(ctx)
-        if bad != nil { return nil, bad }
         const schema = resolve(ctx, "collectionType")?
-        return update(ctx, schema, ctx.params.documentId)
+        const c = caller(ctx)?
+        return update(ctx, c, schema, ctx.params.documentId)
     }))
 
     // single type: cria ou altera o único documento
     router.put("/:name", http.handle((ctx) => {
-        const bad = writeGuard(ctx)
-        if bad != nil { return nil, bad }
         const schema = resolve(ctx, "singleType")?
+        const c = caller(ctx)?
+        const existing = docs.singleDocument(schema)?
+        if existing != nil { return update(ctx, c, schema, existing) }
         const p = http.params(ctx)?
         statusOf(p)?
+        const rule = writeRule(c, "update", schema, p, nil)?
         const data = http.data(ctx)?
         const publish = p.status == "published"
-        const id = docs.create(schema, data, { publish: publish })?
-        const view = if publish || !schema.draftAndPublish { "published" } else { "draft" }
-        return reply(schema, id, p, view)
+        const id = docs.create(schema, pick(data, rule), { publish: publish, actorId: actorOf(c) })?
+        return reply(c, schema, id, p, viewAfter(schema, publish), 200)
     }))
 
     router.delete("/:name/:documentId", http.handle((ctx) => {
-        const bad = writeGuard(ctx)
-        if bad != nil { return nil, bad }
         const schema = resolve(ctx, "collectionType")?
+        const c = caller(ctx)?
+        writeRule(c, "delete", schema, {}, ctx.params.documentId)?
         docs.delete(schema, ctx.params.documentId)?
         // nil: 204 sem corpo
         return nil, nil
     }))
 
     router.delete("/:name", http.handle((ctx) => {
-        const bad = writeGuard(ctx)
-        if bad != nil { return nil, bad }
         const schema = resolve(ctx, "singleType")?
+        const c = caller(ctx)?
         const id = docs.singleDocument(schema)?
+        writeRule(c, "delete", schema, {}, id)?
         if id == nil { return nil, errors.notFound() }
         docs.delete(schema, id)?
         // nil: 204 sem corpo

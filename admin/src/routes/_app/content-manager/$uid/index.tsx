@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { Link, createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { Button, SearchField, Table } from "@heroui/react";
-import { ChevronLeft, ChevronRight, FileText, Plus, SearchX } from "lucide-react";
+import { ChevronLeft, ChevronRight, FileText, Lock, Plus, SearchX, UserRound } from "lucide-react";
 import { Page } from "../../../../components/AppShell";
 import { EmptyState, IconButton, PageHeader, StatusBadge } from "../../../../components/ui";
 import { api } from "../../../../lib/api";
 import { mainField, relativeTime } from "../../../../lib/format";
+import { can, covers, fullName } from "../../../../lib/session";
 import type { Attribute } from "../../../../lib/types";
 
 const PAGE_SIZE = 20;
@@ -16,6 +17,9 @@ interface ListSearch {
 }
 
 export const Route = createFileRoute("/_app/content-manager/$uid/")({
+  beforeLoad: ({ context, params }) => {
+    if (!can(context.permissions, "read", params.uid)) throw redirect({ to: "/content-manager" });
+  },
   // a página e a pesquisa vivem no URL (partilháveis e com "voltar" do browser)
   validateSearch: (s: Record<string, unknown>): ListSearch => ({
     page: Number(s.page) > 1 ? Math.floor(Number(s.page)) : undefined,
@@ -69,6 +73,9 @@ function ListPage() {
   const { uid } = Route.useParams();
   const search = Route.useSearch();
   const { ct, field, data, pagination } = Route.useLoaderData();
+  const { permissions } = Route.useRouteContext();
+  const readRule = can(permissions, "read", uid);
+  const canCreate = !!can(permissions, "create", uid);
   const navigate = useNavigate({ from: Route.fullPath });
   const [text, setText] = useState(search.q ?? "");
   const def = ct.definition;
@@ -77,7 +84,7 @@ function ListPage() {
   useEffect(() => setText(search.q ?? ""), [search.q, uid]);
 
   const primary = def.attributes.find((a) => a.name === field);
-  const extra = def.attributes.filter((a) => a.name !== field && !a.private && SHOWN.includes(a.type)).slice(0, 3);
+  const extra = def.attributes.filter((a) => a.name !== field && !a.private && SHOWN.includes(a.type) && covers(readRule, a.name)).slice(0, 3);
   const page = pagination.page ?? 1;
   const from = pagination.total === 0 ? 0 : (page - 1) * (pagination.pageSize ?? PAGE_SIZE) + 1;
   const to = Math.min(page * (pagination.pageSize ?? PAGE_SIZE), pagination.total);
@@ -90,12 +97,24 @@ function ListPage() {
         crumbs={[{ label: "Content Manager", to: "/content-manager" }, { label: def.displayName }]}
         title={def.displayName}
         description={`${pagination.total} ${pagination.total === 1 ? "entrada" : "entradas"}${search.q ? ` com “${search.q}”` : ""}`}
+        badge={
+          readRule?.ownOnly ? (
+            <span
+              className="inline-flex items-center gap-1 rounded-full bg-default px-2 py-0.5 text-[11.5px] text-muted"
+              title="O seu papel só mostra as entradas que criou"
+            >
+              <Lock size={11} /> só as suas
+            </span>
+          ) : undefined
+        }
         actions={
-          <Link to="/content-manager/$uid/$documentId" params={{ uid, documentId: "new" }}>
-            <Button>
-              <Plus size={15} /> Nova entrada
-            </Button>
-          </Link>
+          canCreate ? (
+            <Link to="/content-manager/$uid/$documentId" params={{ uid, documentId: "new" }}>
+              <Button>
+                <Plus size={15} /> Nova entrada
+              </Button>
+            </Link>
+          ) : undefined
         }
       />
 
@@ -124,13 +143,21 @@ function ListPage() {
           <EmptyState
             icon={FileText}
             title={`Ainda não há ${def.pluralName}`}
-            description="Crie a primeira entrada; pode guardá-la como rascunho e publicar quando estiver pronta."
+            description={
+              canCreate
+                ? readRule?.ownOnly
+                  ? "Ainda não criou entradas neste modelo. Pode guardar como rascunho e publicar mais tarde."
+                  : "Crie a primeira entrada; pode guardá-la como rascunho e publicar quando estiver pronta."
+                : "Não há entradas que o seu papel possa ver."
+            }
             action={
-              <Link to="/content-manager/$uid/$documentId" params={{ uid, documentId: "new" }}>
-                <Button>
-                  <Plus size={15} /> Nova entrada
-                </Button>
-              </Link>
+              canCreate ? (
+                <Link to="/content-manager/$uid/$documentId" params={{ uid, documentId: "new" }}>
+                  <Button>
+                    <Plus size={15} /> Nova entrada
+                  </Button>
+                </Link>
+              ) : undefined
             }
           />
         )
@@ -148,6 +175,7 @@ function ListPage() {
                     <Table.Column key={a.name}>{a.name}</Table.Column>
                   ))}
                   {dp ? <Table.Column>Estado</Table.Column> : null}
+                  <Table.Column>Criado por</Table.Column>
                   <Table.Column className="text-right">Actualizado</Table.Column>
                 </Table.Header>
                 <Table.Body>
@@ -171,6 +199,16 @@ function ListPage() {
                           <StatusBadge status={r.status} />
                         </Table.Cell>
                       ) : null}
+                      <Table.Cell>
+                        {r.createdBy ? (
+                          <span className="inline-flex max-w-40 items-center gap-1.5 truncate text-foreground/80">
+                            <UserRound size={13} className="shrink-0 text-muted" />
+                            {fullName(r.createdBy)}
+                          </span>
+                        ) : (
+                          <span className="text-muted/60">—</span>
+                        )}
+                      </Table.Cell>
                       <Table.Cell className="text-right text-muted">
                         <span title={new Date(r.updatedAt).toLocaleString("pt-PT")}>{relativeTime(r.updatedAt)}</span>
                       </Table.Cell>

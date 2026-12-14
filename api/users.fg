@@ -1,0 +1,86 @@
+// Autenticação dos utilizadores da API (formato do Users & Permissions do Strapi).
+//
+//   POST /api/auth/local                 { identifier, password }            → { jwt, user }
+//   POST /api/auth/local/register        { username, email, password }       → { jwt, user }
+//   POST /api/auth/change-password       { currentPassword, password, passwordConfirmation } → { jwt, user }
+//   POST /api/auth/logout
+//   GET  /api/users/me                   → user
+//
+// Como no Strapi, estas respostas não vêm dentro de { data }. O campo chama-se
+// `jwt` por compatibilidade com os clientes do Strapi, mas o token é opaco
+// (fcu_…): revogável, e só o seu SHA-256 fica na base de dados.
+import web from "fogu:web"
+import security from "fogu:security"
+import * as errors from "../core/errors.fg"
+import * as http from "./http.fg"
+import { bearer } from "./auth.fg"
+
+fn body(ctx) {
+    const [b, e] = ctx.req.json()
+    if e != nil || typeof(b) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto JSON") }
+    return b, nil
+}
+
+export fn mount(r, admins, endUsers) {
+    const users = endUsers.users
+    const sessions = endUsers.sessions
+
+    // 5 tentativas seguidas por identificador, depois 1 por minuto; limites
+    // globais que protegem o CPU do argon2id
+    let perIdentifier = security.rateLimiter(1.0 / 60.0, 5)
+    let logins = security.rateLimiter(5.0, 20)
+    let registrations = security.rateLimiter(2.0, 10)
+
+    let tooMany = fn() { return errors.fail(429, "RateLimitError", "demasiadas tentativas: espere um minuto e tente de novo") }
+
+    let signIn = fn(ctx, user, status = 200) {
+        const s = sessions.open(user.id, ctx.headers["user-agent"], true)?
+        return web.json({ jwt: s.token, user: user }, { status: status }), nil
+    }
+
+    // utilizador da sessão do pedido, ou 401
+    let current = fn(ctx) {
+        const token = bearer(ctx)
+        if token == nil || !token.starts_with("fcu_") { return nil, errors.unauthorized() }
+        const s = sessions.resolve(token)?
+        if s == nil { return nil, errors.unauthorized("sessão inválida ou expirada") }
+        return s, nil
+    }
+
+    r.post("/auth/local", http.handle((ctx) => {
+        const b = body(ctx)?
+        const key = if typeof(b.identifier) == "str" { b.identifier.trim().lower() } else { "" }
+        if !logins.allow() || !perIdentifier.allow(key) { return nil, tooMany() }
+        const user = users.authenticate(b.identifier, b.password)?
+        perIdentifier.reset(key)
+        return signIn(ctx, user)
+    }))
+
+    r.post("/auth/local/register", http.handle((ctx) => {
+        if !admins.settings.get().allowRegister { return nil, errors.forbidden("o registo está fechado") }
+        if !registrations.allow() { return nil, tooMany() }
+        const b = body(ctx)?
+        const user = users.register(b, endUsers.roles.idOf("authenticated"))?
+        return signIn(ctx, user)
+    }))
+
+    r.post("/auth/change-password", http.handle((ctx) => {
+        const s = current(ctx)?
+        const b = body(ctx)?
+        const user = users.changePassword(s.user.id, b)?
+        // a password mudou: as sessões antigas (incluindo esta) deixam de valer
+        sessions.revokeAll(s.user.id)?
+        return signIn(ctx, user)
+    }))
+
+    r.post("/auth/logout", http.handle((ctx) => {
+        const s = current(ctx)?
+        sessions.revoke(s.user.id, s.sessionId)?
+        return nil, nil
+    }))
+
+    r.get("/users/me", http.handle((ctx) => {
+        const s = current(ctx)?
+        return web.json(s.user), nil
+    }))
+}

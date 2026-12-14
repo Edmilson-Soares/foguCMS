@@ -6,14 +6,14 @@
 import crypto from "fogu:crypto"
 import * as errors from "../core/errors.fg"
 
-fn bearer(ctx) {
+export fn bearer(ctx) {
     const h = ctx.headers["authorization"]
     if typeof(h) != "str" || !h.starts_with("Bearer ") { return nil }
     const t = h.slice(7).trim()
     return if t == "" { nil } else { t }
 }
 
-export const SERVICE = { id: nil, email: nil, firstname: "Token de serviço", lastname: "", role: "super-admin", isActive: true, service: true }
+export const SERVICE = { id: nil, email: nil, firstname: "Token de serviço", lastname: "", role: "super-admin", roleName: "Super Admin", isActive: true, service: true }
 
 export fn create(cfg, sessions) {
     // principal do pedido: { user, sessionId } ou nil
@@ -48,7 +48,7 @@ export fn create(cfg, sessions) {
     }
 }
 
-// só super-admin (modelos, administradores, definições)
+// só super-admin (modelos, administradores, papéis, definições)
 export fn requireSuperAdmin(ctx) {
     if ctx.admin == nil || ctx.admin.role != "super-admin" {
         return nil, errors.forbidden("só um super-admin pode fazer isto")

@@ -1,6 +1,24 @@
 // Cliente da API de administração. O painel não tem acesso directo à base de
 // dados: tudo passa por aqui.
-import type { AdminUser, ContentType, Dashboard, Definition, Entry, InitInfo, Pagination, Plan, Session, Settings, SignIn, ValidationIssue } from "./types";
+import type {
+  AdminRole,
+  AdminUser,
+  ContentType,
+  Dashboard,
+  Definition,
+  EndUser,
+  EndUserRole,
+  Entry,
+  InitInfo,
+  MyPermissions,
+  Pagination,
+  Permission,
+  Plan,
+  Session,
+  Settings,
+  SignIn,
+  ValidationIssue,
+} from "./types";
 
 const BASE = (import.meta.env.VITE_FOGUCMS_URL as string | undefined) ?? "http://127.0.0.1:1337";
 const TOKEN_KEY = "fogucms.token";
@@ -101,6 +119,38 @@ export const api = {
   },
   settings: async () => (await request<Settings>("GET", "/admin/settings")).data,
   updateSettings: async (data: Partial<Settings>) => (await request<Settings>("PUT", "/admin/settings", { data })).data,
+
+  // ------------------------------------------------------------ papéis e permissões (fase 3)
+  myPermissions: async () => (await request<MyPermissions>("GET", "/admin/users/me/permissions")).data,
+  roles: async () => (await request<AdminRole[]>("GET", "/admin/roles")).data,
+  role: async (code: string) => (await request<AdminRole>("GET", `/admin/roles/${enc(code)}`)).data,
+  createRole: async (data: { name: string; description?: string; permissions?: Permission[] }) =>
+    (await request<AdminRole>("POST", "/admin/roles", { data })).data,
+  updateRole: async (code: string, data: { name?: string; description?: string; permissions?: Permission[] }) =>
+    (await request<AdminRole>("PUT", `/admin/roles/${enc(code)}`, { data })).data,
+  deleteRole: async (code: string) => {
+    await request("DELETE", `/admin/roles/${enc(code)}`);
+  },
+
+  endUsers: async (params: { page?: number; pageSize?: number; q?: string; role?: number }) => {
+    const qs = queryString(params);
+    const r = await request<EndUser[]>("GET", `/admin/end-users${qs ? "?" + qs : ""}`);
+    return { data: r.data, pagination: (r.meta.pagination ?? {}) as Pagination };
+  },
+  createEndUser: async (data: Record<string, unknown>) => (await request<EndUser>("POST", "/admin/end-users", { data })).data,
+  updateEndUser: async (id: number, data: Record<string, unknown>) => (await request<EndUser>("PUT", `/admin/end-users/${id}`, { data })).data,
+  deleteEndUser: async (id: number) => {
+    await request("DELETE", `/admin/end-users/${id}`);
+  },
+  endUserRoles: async () => (await request<EndUserRole[]>("GET", "/admin/end-user-roles")).data,
+  endUserRole: async (id: number) => (await request<EndUserRole>("GET", `/admin/end-user-roles/${id}`)).data,
+  createEndUserRole: async (data: { name: string; description?: string; permissions?: string[] }) =>
+    (await request<EndUserRole>("POST", "/admin/end-user-roles", { data })).data,
+  updateEndUserRole: async (id: number, data: { name?: string; description?: string; permissions?: string[] }) =>
+    (await request<EndUserRole>("PUT", `/admin/end-user-roles/${id}`, { data })).data,
+  deleteEndUserRole: async (id: number) => {
+    await request("DELETE", `/admin/end-user-roles/${id}`);
+  },
 
   dashboard: async () => (await request<Dashboard>("GET", "/admin/dashboard")).data,
 

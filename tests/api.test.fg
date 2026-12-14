@@ -18,6 +18,14 @@ describe("API HTTP", () => {
         return { status: r.status, body: parsed, headers: r.headers }
     }
 
+    // dá ao papel Public mais acções da API
+    let grantPublic = fn(actions) {
+        const pub = call("GET", "/admin/end-user-roles").body.data.filter((x) => x.type == "public")[0]
+        const current = call("GET", `/admin/end-user-roles/${pub.id}`).body.data.permissions
+        const r = call("PUT", `/admin/end-user-roles/${pub.id}`, { data: { permissions: current.concat(actions) } })
+        expect(r.status).toBe(200)
+    }
+
     beforeAll(() => {
         db = apoio.freshDb()?
         let registry = schemas.create(db)
@@ -70,6 +78,7 @@ describe("API HTTP", () => {
         const r = call("POST", "/admin/content-types", { data: article })
         expect(r.status).toBe(201)
         expect(r.body.data.uid).toBe("api::article.article")
+        grantPublic(["api::article.article.find", "api::article.article.findOne"])
         const bad = call("POST", "/admin/content-types", { data: { kind: "x" } })
         expect(bad.status).toBe(400)
         expect(bad.body.error.name).toBe("ValidationError")
@@ -103,9 +112,10 @@ describe("API HTTP", () => {
         expect(one.body.data.secret).toBeNil()
     })
 
-    test("escrever pela API REST exige o token", () => {
+    test("escrever pela API REST exige permissão", () => {
         const r = call("POST", "/api/articles", { data: { title: "x" } }, { "content-type": "application/json" })
-        expect(r.status).toBe(401)
+        expect(r.status).toBe(403)
+        expect(r.body.error.name).toBe("ForbiddenError")
     })
 
     test("criar e publicar de uma vez com ?status=published", () => {
@@ -143,6 +153,8 @@ describe("API HTTP", () => {
     test("single types", () => {
         const home = { kind: "singleType", singularName: "homepage", pluralName: "homepages", displayName: "Homepage", attributes: [{ name: "headline", type: "string" }] }
         expect(call("POST", "/admin/content-types", { data: home }).status).toBe(201)
+        expect(call("GET", "/api/homepage", nil, {}).status).toBe(403)
+        grantPublic(["api::homepage.homepage.find"])
         expect(call("GET", "/api/homepage", nil, {}).status).toBe(404)
         expect(call("PUT", "/api/homepage?status=published", { data: { headline: "Bem-vindo" } }).status).toBe(200)
         expect(call("PUT", "/api/homepage?status=published", { data: { headline: "Olá" } }).body.data.headline).toBe("Olá")

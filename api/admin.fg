@@ -1,5 +1,6 @@
 // API de administração. Exige uma sessão de administrador (ou o token de
-// serviço); o Content-Type Builder exige o papel super-admin.
+// serviço); o Content-Type Builder exige o papel super-admin; o Content
+// Manager, as permissões do papel do administrador.
 //
 // Content-Type Builder
 //   GET    /admin/content-types
@@ -24,9 +25,21 @@ import web from "fogu:web"
 import * as errors from "../core/errors.fg"
 import * as http from "./http.fg"
 import * as account from "./account.fg"
+import * as access from "./access.fg"
 import { requireSuperAdmin } from "./auth.fg"
 
 const BULK_MAX = 100
+const VERB = { read: "ler", create: "criar", update: "alterar", delete: "apagar", publish: "publicar" }
+
+// só os campos que a regra cobre (nil = todos)
+fn pick(data, rule) {
+    if rule.fields == nil { return data }
+    let out = {}
+    for k, v in data {
+        if rule.fields.contains(k) { out[k] = v }
+    }
+    return out
+}
 
 fn statusOf(p) {
     const s = p.status ?? "draft"
@@ -40,10 +53,11 @@ fn definitionBody(ctx) {
     return body, nil
 }
 
-export fn mount(app, cfg, schemas, docs, admins) {
+export fn mount(app, cfg, schemas, docs, admins, endUsers) {
     let r = web.router()
     r.use(admins.auth.middleware(account.PUBLIC, http.fail))
     account.mount(r, admins)
+    access.mount(r, schemas, admins, endUsers)
 
     // ---------------------------------------------------------- content types
 
@@ -83,10 +97,19 @@ export fn mount(app, cfg, schemas, docs, admins) {
 
     r.delete("/content-types/:uid", http.handle((ctx) => {
         requireSuperAdmin(ctx)?
-        return http.ok(schemas.remove(ctx.params.uid, ctx.query.force == "true")?), nil
+        const res = schemas.remove(ctx.params.uid, ctx.query.force == "true")?
+        // as permissões sobre o modelo apagado deixam de fazer sentido
+        admins.roles.forgetSubject(ctx.params.uid)?
+        endUsers.roles.forgetSubject(ctx.params.uid)?
+        return http.ok(res), nil
     }))
 
     // ---------------------------------------------------------- content manager
+    //
+    // Cada rota pede a permissão do papel do administrador (roles.allow): uma
+    // regra { fields, ownOnly }. fields limita os campos lidos e escritos (os
+    // outros são ignorados na escrita, como no Strapi); ownOnly limita aos
+    // documentos que o próprio criou.
 
     let schemaOf = fn(ctx) {
         const s = schemas.get(ctx.params.uid)
@@ -94,82 +117,128 @@ export fn mount(app, cfg, schemas, docs, admins) {
         return s, nil
     }
 
-    let entry = fn(schema, id, status) {
-        const e = docs.findOne(schema, id, { populate: "*" }, { admin: true, status: status })?
+    let guard = fn(ctx, action, schema) {
+        const rule = admins.roles.allow(ctx.admin, action, schema.uid)
+        if rule == nil { return nil, errors.forbidden(`sem permissão para ${VERB[action]} ${schema.displayName}`) }
+        return rule, nil
+    }
+
+    // regra com ownOnly: o documento tem de ser do próprio
+    let ownership = fn(ctx, rule, schema, documentId) {
+        if !rule.ownOnly { return nil, nil }
+        const owner = docs.ownerOf(schema, documentId)?
+        if owner != ctx.admin.id { return nil, errors.forbidden("só pode fazer isto em documentos que criou") }
+        return nil, nil
+    }
+
+    let accessOf = fn(ctx) {
+        if ctx.admin.role == "super-admin" { return nil }
+        const user = ctx.admin
+        return (uid) => admins.roles.allow(user, "read", uid)
+    }
+
+    let readCtx = fn(ctx, rule, status) {
+        const owner = if rule.ownOnly { ctx.admin.id } else { nil }
+        return { admin: true, status: status, ownerId: owner, access: accessOf(ctx) }
+    }
+
+    // entrada depois de uma escrita, como o administrador a pode ver
+    let entry = fn(ctx, schema, id, status) {
+        const rule = admins.roles.allow(ctx.admin, "read", schema.uid)
+        if rule == nil { return { documentId: id }, nil }
+        const rc = readCtx(ctx, rule, status)
+        const e = docs.findOne(schema, id, { populate: "*" }, rc)?
         if e == nil && status == "draft" && !schema.draftAndPublish {
-            return docs.findOne(schema, id, { populate: "*" }, { admin: true, status: "published" })
+            return docs.findOne(schema, id, { populate: "*" }, readCtx(ctx, rule, "published"))
         }
-        return e, nil
+        return e ?? { documentId: id }, nil
     }
 
     let viewOf = fn(schema) { return if schema.draftAndPublish { "draft" } else { "published" } }
 
     r.get("/content-manager/:uid", http.handle((ctx) => {
         const schema = schemaOf(ctx)?
+        const rule = guard(ctx, "read", schema)?
         const p = http.params(ctx)?
         let status = statusOf(p)?
         if !schema.draftAndPublish { status = "published" }
-        const res = docs.find(schema, p, { admin: true, status: status })?
+        const res = docs.find(schema, p, readCtx(ctx, rule, status))?
         return http.ok(res.data, res.meta), nil
     }))
 
     r.get("/content-manager/:uid/:documentId", http.handle((ctx) => {
         const schema = schemaOf(ctx)?
+        const rule = guard(ctx, "read", schema)?
         const p = http.params(ctx)?
         let status = statusOf(p)?
         if !schema.draftAndPublish { status = "published" }
-        const e = docs.findOne(schema, ctx.params.documentId, p, { admin: true, status: status })?
+        const e = docs.findOne(schema, ctx.params.documentId, p, readCtx(ctx, rule, status))?
         if e == nil { return nil, errors.notFound() }
         return http.ok(e), nil
     }))
 
     r.post("/content-manager/:uid", http.handle((ctx) => {
         const schema = schemaOf(ctx)?
+        const rule = guard(ctx, "create", schema)?
         const data = http.data(ctx)?
-        const id = docs.create(schema, data, {})?
-        return http.ok(entry(schema, id, viewOf(schema))?, nil, 201), nil
+        const id = docs.create(schema, pick(data, rule), { actorId: ctx.admin.id })?
+        return http.ok(entry(ctx, schema, id, viewOf(schema))?, nil, 201), nil
     }))
 
     r.put("/content-manager/:uid/:documentId", http.handle((ctx) => {
         const schema = schemaOf(ctx)?
+        const rule = guard(ctx, "update", schema)?
+        ownership(ctx, rule, schema, ctx.params.documentId)?
         const data = http.data(ctx)?
-        docs.update(schema, ctx.params.documentId, data, {})?
-        return http.ok(entry(schema, ctx.params.documentId, viewOf(schema))?), nil
+        docs.update(schema, ctx.params.documentId, pick(data, rule), { actorId: ctx.admin.id })?
+        return http.ok(entry(ctx, schema, ctx.params.documentId, viewOf(schema))?), nil
     }))
 
     r.delete("/content-manager/:uid/:documentId", http.handle((ctx) => {
         const schema = schemaOf(ctx)?
+        const rule = guard(ctx, "delete", schema)?
+        ownership(ctx, rule, schema, ctx.params.documentId)?
         docs.delete(schema, ctx.params.documentId)?
         return nil, nil
     }))
+
+    // descartar o rascunho é uma alteração; publicar e despublicar, publicação
+    const ACTION_RULE = { publish: "publish", unpublish: "publish", discard: "update" }
 
     r.post("/content-manager/:uid/:documentId/actions/:action", http.handle((ctx) => {
         const schema = schemaOf(ctx)?
         const id = ctx.params.documentId
         const action = ctx.params.action
+        if !ACTION_RULE.has(action) { return nil, errors.notFound() }
+        const rule = guard(ctx, ACTION_RULE[action], schema)?
+        ownership(ctx, rule, schema, id)?
         if action == "publish" { docs.publish(schema, id)? }
         else if action == "unpublish" { docs.unpublish(schema, id)? }
-        else if action == "discard" { docs.discardDraft(schema, id)? }
-        else { return nil, errors.notFound() }
-        return http.ok(entry(schema, id, "draft")?), nil
+        else { docs.discardDraft(schema, id)? }
+        return http.ok(entry(ctx, schema, id, "draft")?), nil
     }))
+
+    const BULK_RULE = { "bulk-delete": "delete", "bulk-publish": "publish", "bulk-unpublish": "publish" }
 
     r.post("/content-manager/:uid/actions/:action", http.handle((ctx) => {
         const schema = schemaOf(ctx)?
+        const action = ctx.params.action
+        if !BULK_RULE.has(action) { return nil, errors.notFound() }
+        const rule = guard(ctx, BULK_RULE[action], schema)?
         const [body, be] = ctx.req.json()
         if be != nil || typeof(body) != "map" || typeof(body.documentIds) != "list" {
             return nil, errors.badRequest("o corpo tem de ser { \"documentIds\": [...] }")
         }
         if len(body.documentIds) > BULK_MAX { return nil, errors.badRequest(`no máximo ${BULK_MAX} documentos de cada vez`) }
-        const action = ctx.params.action
         let done = []
         let failed = []
         for id in body.documentIds {
-            let res = nil
-            if action == "bulk-delete" { res = docs.delete(schema, id) }
-            else if action == "bulk-publish" { res = docs.publish(schema, id) }
-            else if action == "bulk-unpublish" { res = docs.unpublish(schema, id) }
-            else { return nil, errors.notFound() }
+            let res = ownership(ctx, rule, schema, id)
+            if res[1] == nil {
+                if action == "bulk-delete" { res = docs.delete(schema, id) }
+                else if action == "bulk-publish" { res = docs.publish(schema, id) }
+                else { res = docs.unpublish(schema, id) }
+            }
             const [_v, e] = res
             if e == nil {
                 done.push(id)
@@ -183,11 +252,14 @@ export fn mount(app, cfg, schemas, docs, admins) {
 
     // ---------------------------------------------------------- dashboard
 
+    // só os modelos que o administrador pode ler; com ownOnly, só os seus documentos
     r.get("/dashboard", http.handle((ctx) => {
         let types = []
         let totals = { documents: 0, drafts: 0, published: 0 }
         for schema in schemas.list() {
-            const c = docs.counts(schema)?
+            const rule = admins.roles.allow(ctx.admin, "read", schema.uid)
+            if rule == nil { continue }
+            const c = docs.counts(schema, if rule.ownOnly { ctx.admin.id } else { nil })?
             types.push({ uid: schema.uid, displayName: schema.displayName, kind: schema.kind, draftAndPublish: schema.draftAndPublish, counts: c })
             const d = c.documents
             totals.documents = totals.documents + d

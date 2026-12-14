@@ -20,11 +20,16 @@ import { Route as AppContentManagerIndexRouteImport } from './routes/_app/conten
 import { Route as AppContentTypesIndexRouteImport } from './routes/_app/content-types/index'
 import { Route as AppContentTypesUidRouteImport } from './routes/_app/content-types/$uid'
 import { Route as AppSettingsIndexRouteImport } from './routes/_app/settings/index'
+import { Route as AppSettingsEndUsersRouteImport } from './routes/_app/settings/end-users'
 import { Route as AppSettingsProfileRouteImport } from './routes/_app/settings/profile'
 import { Route as AppSettingsSessionsRouteImport } from './routes/_app/settings/sessions'
 import { Route as AppSettingsUsersRouteImport } from './routes/_app/settings/users'
 import { Route as AppContentManagerUidIndexRouteImport } from './routes/_app/content-manager/$uid/index'
 import { Route as AppContentManagerUidDocumentIdRouteImport } from './routes/_app/content-manager/$uid/$documentId'
+import { Route as AppSettingsApiRolesIndexRouteImport } from './routes/_app/settings/api-roles/index'
+import { Route as AppSettingsApiRolesIdRouteImport } from './routes/_app/settings/api-roles/$id'
+import { Route as AppSettingsRolesIndexRouteImport } from './routes/_app/settings/roles/index'
+import { Route as AppSettingsRolesCodeRouteImport } from './routes/_app/settings/roles/$code'
 
 const AppRoute = AppRouteImport.update({
   id: '/_app',
@@ -80,6 +85,11 @@ const AppSettingsIndexRoute = AppSettingsIndexRouteImport.update({
   path: '/',
   getParentRoute: () => AppSettingsRoute,
 } as any)
+const AppSettingsEndUsersRoute = AppSettingsEndUsersRouteImport.update({
+  id: '/end-users',
+  path: '/end-users',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
 const AppSettingsProfileRoute = AppSettingsProfileRouteImport.update({
   id: '/profile',
   path: '/profile',
@@ -107,6 +117,27 @@ const AppContentManagerUidDocumentIdRoute =
     path: '/$uid/$documentId',
     getParentRoute: () => AppContentManagerRoute,
   } as any)
+const AppSettingsApiRolesIndexRoute =
+  AppSettingsApiRolesIndexRouteImport.update({
+    id: '/api-roles/',
+    path: '/api-roles/',
+    getParentRoute: () => AppSettingsRoute,
+  } as any)
+const AppSettingsApiRolesIdRoute = AppSettingsApiRolesIdRouteImport.update({
+  id: '/api-roles/$id',
+  path: '/api-roles/$id',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
+const AppSettingsRolesIndexRoute = AppSettingsRolesIndexRouteImport.update({
+  id: '/roles/',
+  path: '/roles/',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
+const AppSettingsRolesCodeRoute = AppSettingsRolesCodeRouteImport.update({
+  id: '/roles/$code',
+  path: '/roles/$code',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
@@ -116,6 +147,7 @@ export interface FileRoutesByFullPath {
   '/content-types': typeof AppContentTypesRouteWithChildren
   '/settings': typeof AppSettingsRouteWithChildren
   '/content-types/$uid': typeof AppContentTypesUidRoute
+  '/settings/end-users': typeof AppSettingsEndUsersRoute
   '/settings/profile': typeof AppSettingsProfileRoute
   '/settings/sessions': typeof AppSettingsSessionsRoute
   '/settings/users': typeof AppSettingsUsersRoute
@@ -123,13 +155,18 @@ export interface FileRoutesByFullPath {
   '/content-types/': typeof AppContentTypesIndexRoute
   '/settings/': typeof AppSettingsIndexRoute
   '/content-manager/$uid/$documentId': typeof AppContentManagerUidDocumentIdRoute
+  '/settings/api-roles/$id': typeof AppSettingsApiRolesIdRoute
+  '/settings/roles/$code': typeof AppSettingsRolesCodeRoute
   '/content-manager/$uid/': typeof AppContentManagerUidIndexRoute
+  '/settings/api-roles/': typeof AppSettingsApiRolesIndexRoute
+  '/settings/roles/': typeof AppSettingsRolesIndexRoute
 }
 export interface FileRoutesByTo {
   '/login': typeof LoginRoute
   '/register': typeof RegisterRoute
   '/': typeof AppIndexRoute
   '/content-types/$uid': typeof AppContentTypesUidRoute
+  '/settings/end-users': typeof AppSettingsEndUsersRoute
   '/settings/profile': typeof AppSettingsProfileRoute
   '/settings/sessions': typeof AppSettingsSessionsRoute
   '/settings/users': typeof AppSettingsUsersRoute
@@ -137,7 +174,11 @@ export interface FileRoutesByTo {
   '/content-types': typeof AppContentTypesIndexRoute
   '/settings': typeof AppSettingsIndexRoute
   '/content-manager/$uid/$documentId': typeof AppContentManagerUidDocumentIdRoute
+  '/settings/api-roles/$id': typeof AppSettingsApiRolesIdRoute
+  '/settings/roles/$code': typeof AppSettingsRolesCodeRoute
   '/content-manager/$uid': typeof AppContentManagerUidIndexRoute
+  '/settings/api-roles': typeof AppSettingsApiRolesIndexRoute
+  '/settings/roles': typeof AppSettingsRolesIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -149,6 +190,7 @@ export interface FileRoutesById {
   '/_app/settings': typeof AppSettingsRouteWithChildren
   '/_app/': typeof AppIndexRoute
   '/_app/content-types/$uid': typeof AppContentTypesUidRoute
+  '/_app/settings/end-users': typeof AppSettingsEndUsersRoute
   '/_app/settings/profile': typeof AppSettingsProfileRoute
   '/_app/settings/sessions': typeof AppSettingsSessionsRoute
   '/_app/settings/users': typeof AppSettingsUsersRoute
@@ -156,7 +198,11 @@ export interface FileRoutesById {
   '/_app/content-types/': typeof AppContentTypesIndexRoute
   '/_app/settings/': typeof AppSettingsIndexRoute
   '/_app/content-manager/$uid/$documentId': typeof AppContentManagerUidDocumentIdRoute
+  '/_app/settings/api-roles/$id': typeof AppSettingsApiRolesIdRoute
+  '/_app/settings/roles/$code': typeof AppSettingsRolesCodeRoute
   '/_app/content-manager/$uid/': typeof AppContentManagerUidIndexRoute
+  '/_app/settings/api-roles/': typeof AppSettingsApiRolesIndexRoute
+  '/_app/settings/roles/': typeof AppSettingsRolesIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -168,6 +214,7 @@ export interface FileRouteTypes {
     | '/content-types'
     | '/settings'
     | '/content-types/$uid'
+    | '/settings/end-users'
     | '/settings/profile'
     | '/settings/sessions'
     | '/settings/users'
@@ -175,13 +222,18 @@ export interface FileRouteTypes {
     | '/content-types/'
     | '/settings/'
     | '/content-manager/$uid/$documentId'
+    | '/settings/api-roles/$id'
+    | '/settings/roles/$code'
     | '/content-manager/$uid/'
+    | '/settings/api-roles/'
+    | '/settings/roles/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/login'
     | '/register'
     | '/'
     | '/content-types/$uid'
+    | '/settings/end-users'
     | '/settings/profile'
     | '/settings/sessions'
     | '/settings/users'
@@ -189,7 +241,11 @@ export interface FileRouteTypes {
     | '/content-types'
     | '/settings'
     | '/content-manager/$uid/$documentId'
+    | '/settings/api-roles/$id'
+    | '/settings/roles/$code'
     | '/content-manager/$uid'
+    | '/settings/api-roles'
+    | '/settings/roles'
   id:
     | '__root__'
     | '/_app'
@@ -200,6 +256,7 @@ export interface FileRouteTypes {
     | '/_app/settings'
     | '/_app/'
     | '/_app/content-types/$uid'
+    | '/_app/settings/end-users'
     | '/_app/settings/profile'
     | '/_app/settings/sessions'
     | '/_app/settings/users'
@@ -207,7 +264,11 @@ export interface FileRouteTypes {
     | '/_app/content-types/'
     | '/_app/settings/'
     | '/_app/content-manager/$uid/$documentId'
+    | '/_app/settings/api-roles/$id'
+    | '/_app/settings/roles/$code'
     | '/_app/content-manager/$uid/'
+    | '/_app/settings/api-roles/'
+    | '/_app/settings/roles/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -295,6 +356,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSettingsIndexRouteImport
       parentRoute: typeof AppSettingsRoute
     }
+    '/_app/settings/end-users': {
+      id: '/_app/settings/end-users'
+      path: '/end-users'
+      fullPath: '/settings/end-users'
+      preLoaderRoute: typeof AppSettingsEndUsersRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
     '/_app/settings/profile': {
       id: '/_app/settings/profile'
       path: '/profile'
@@ -330,6 +398,34 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppContentManagerUidDocumentIdRouteImport
       parentRoute: typeof AppContentManagerRoute
     }
+    '/_app/settings/api-roles/': {
+      id: '/_app/settings/api-roles/'
+      path: '/api-roles'
+      fullPath: '/settings/api-roles/'
+      preLoaderRoute: typeof AppSettingsApiRolesIndexRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
+    '/_app/settings/api-roles/$id': {
+      id: '/_app/settings/api-roles/$id'
+      path: '/api-roles/$id'
+      fullPath: '/settings/api-roles/$id'
+      preLoaderRoute: typeof AppSettingsApiRolesIdRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
+    '/_app/settings/roles/': {
+      id: '/_app/settings/roles/'
+      path: '/roles'
+      fullPath: '/settings/roles/'
+      preLoaderRoute: typeof AppSettingsRolesIndexRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
+    '/_app/settings/roles/$code': {
+      id: '/_app/settings/roles/$code'
+      path: '/roles/$code'
+      fullPath: '/settings/roles/$code'
+      preLoaderRoute: typeof AppSettingsRolesCodeRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
   }
 }
 
@@ -363,17 +459,27 @@ const AppContentTypesRouteWithChildren = AppContentTypesRoute._addFileChildren(
 )
 
 interface AppSettingsRouteChildren {
+  AppSettingsEndUsersRoute: typeof AppSettingsEndUsersRoute
   AppSettingsProfileRoute: typeof AppSettingsProfileRoute
   AppSettingsSessionsRoute: typeof AppSettingsSessionsRoute
   AppSettingsUsersRoute: typeof AppSettingsUsersRoute
   AppSettingsIndexRoute: typeof AppSettingsIndexRoute
+  AppSettingsApiRolesIdRoute: typeof AppSettingsApiRolesIdRoute
+  AppSettingsRolesCodeRoute: typeof AppSettingsRolesCodeRoute
+  AppSettingsApiRolesIndexRoute: typeof AppSettingsApiRolesIndexRoute
+  AppSettingsRolesIndexRoute: typeof AppSettingsRolesIndexRoute
 }
 
 const AppSettingsRouteChildren: AppSettingsRouteChildren = {
+  AppSettingsEndUsersRoute: AppSettingsEndUsersRoute,
   AppSettingsProfileRoute: AppSettingsProfileRoute,
   AppSettingsSessionsRoute: AppSettingsSessionsRoute,
   AppSettingsUsersRoute: AppSettingsUsersRoute,
   AppSettingsIndexRoute: AppSettingsIndexRoute,
+  AppSettingsApiRolesIdRoute: AppSettingsApiRolesIdRoute,
+  AppSettingsRolesCodeRoute: AppSettingsRolesCodeRoute,
+  AppSettingsApiRolesIndexRoute: AppSettingsApiRolesIndexRoute,
+  AppSettingsRolesIndexRoute: AppSettingsRolesIndexRoute,
 }
 
 const AppSettingsRouteWithChildren = AppSettingsRoute._addFileChildren(

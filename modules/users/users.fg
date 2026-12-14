@@ -1,0 +1,209 @@
+// Utilizadores finais da API (equivalente ao Users & Permissions do Strapi).
+//
+// Entram com email ou username e password em /api/auth/local e recebem um
+// token opaco (fcu_…). O papel decide o que podem fazer na API REST.
+import crypto from "fogu:crypto"
+import password from "fogu:password"
+import regex from "fogu:regex"
+import * as errors from "../../core/errors.fg"
+import * as dbx from "../../core/db.fg"
+import { checkPassword } from "../admin/users.fg"
+
+const EMAIL = regex.compile("^[^@\\s]{1,64}@[^@\\s]{1,255}\\.[^@\\s]{1,63}$")?
+const USERNAME = regex.compile("^[A-Za-z0-9._-]{3,50}$")?
+const DUMMY_HASH = password.hash("fogucms-sem-utilizador-1")?
+
+const COLUMNS = "u.id, u.document_id, u.username, u.email, u.provider, u.confirmed, u.blocked, u.created_at, u.updated_at, u.role_id, r.type AS role_type, r.name AS role_name"
+const FROM = "fogucms_up_users u JOIN fogucms_up_roles r ON r.id = u.role_id"
+
+export fn toUser(row) {
+    return {
+        id: row.id,
+        documentId: row.document_id,
+        username: row.username,
+        email: row.email,
+        provider: row.provider,
+        confirmed: row.confirmed,
+        blocked: row.blocked,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        role: { id: row.role_id, type: row.role_type, name: row.role_name },
+    }
+}
+
+// sessões dos utilizadores da API; contas bloqueadas não entram
+export fn sessionKind() {
+    return {
+        prefix: "fcu_",
+        table: "fogucms_up_sessions",
+        resolve: `SELECT s.id AS session_id, s.last_seen_at < now() - interval '1 minute' AS stale, ${COLUMNS} FROM fogucms_up_sessions s JOIN ${FROM} ON u.id = s.user_id WHERE s.token_hash = $1 AND s.expires_at > now() AND NOT u.blocked`,
+        toUser: toUser,
+    }
+}
+
+fn translate(e) {
+    const c = dbx.uniqueConstraint(e)
+    if c == "fogucms_up_users_email" {
+        return errors.validation("dados inválidos", [{ path: "email", message: "já existe uma conta com este email" }])
+    }
+    if c == "fogucms_up_users_username" {
+        return errors.validation("dados inválidos", [{ path: "username", message: "este nome de utilizador já existe" }])
+    }
+    if dbx.isForeignKey(e) {
+        return errors.validation("dados inválidos", [{ path: "role", message: "papel desconhecido" }])
+    }
+    return e
+}
+
+// mode: "create" | "update" | "register"
+fn check(data, mode) {
+    if typeof(data) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto") }
+    let issues = []
+    let out = {}
+    const creating = mode != "update"
+    if creating || data.has("username") {
+        const v = data.username
+        if typeof(v) != "str" || !USERNAME.test(v.trim()) {
+            issues.push({ path: "username", message: "3 a 50 caracteres: letras, números, ponto, hífen ou sublinhado" })
+        } else { out.username = v.trim() }
+    }
+    if creating || data.has("email") {
+        const v = data.email
+        if typeof(v) != "str" || len(v.trim()) > 320 || !EMAIL.test(v.trim()) {
+            issues.push({ path: "email", message: "endereço de email inválido" })
+        } else { out.email = v.trim().lower() }
+    }
+    if creating || data.has("password") {
+        for i in checkPassword(data.password) { issues.push(i) }
+        out.password = data.password
+    }
+    if mode != "register" {
+        if data.has("role") {
+            if typeof(data.role) != "int" { issues.push({ path: "role", message: "id do papel" }) }
+            else { out.role = data.role }
+        }
+        for flag in ["blocked", "confirmed"] {
+            if data.has(flag) {
+                if typeof(data[flag]) != "bool" { issues.push({ path: flag, message: "tem de ser true ou false" }) }
+                else { out[flag] = data[flag] }
+            }
+        }
+    }
+    if len(issues) > 0 { return nil, errors.validation("dados inválidos", issues) }
+    return out, nil
+}
+
+export fn create(db) {
+    let get = fn(id) {
+        const row = db.one(`SELECT ${COLUMNS} FROM ${FROM} WHERE u.id = $1`, [id])?
+        if row == nil { return nil, errors.notFound("utilizador não encontrado") }
+        return toUser(row), nil
+    }
+
+    // roleId: papel a usar se `p.role` não vier
+    let insert = fn(p, roleId) {
+        const hash = password.hash(p.password)?
+        const [row, e] = db.one(
+            "INSERT INTO fogucms_up_users (document_id, username, email, password_hash, role_id, blocked, confirmed) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+            [crypto.uuidv7(), p.username, p.email, hash, p.role ?? roleId, p.blocked ?? false, p.confirmed ?? true],
+        )
+        if e != nil { return nil, translate(e) }
+        return get(row.id)
+    }
+
+    return {
+        get: get,
+
+        // registo público em /api/auth/local/register
+        register: fn(data, roleId) {
+            const p = check(data, "register")?
+            return insert(p, roleId)
+        },
+
+        // email ou username e password → utilizador não bloqueado
+        authenticate: fn(identifier, pw) {
+            if typeof(identifier) != "str" || typeof(pw) != "str" || identifier.trim() == "" || len(pw) > 128 {
+                return nil, errors.validation("dados inválidos", [{ path: "identifier", message: "identifier e password obrigatórios" }])
+            }
+            const row = db.one("SELECT id, password_hash, blocked FROM fogucms_up_users WHERE lower(email) = lower($1) OR lower(username) = lower($1) ORDER BY lower(email) = lower($1) DESC LIMIT 1", [identifier.trim()])?
+            const hash = if row == nil { DUMMY_HASH } else { row.password_hash }
+            const ok = password.verify(pw, hash)?
+            if row == nil || !ok { return nil, errors.unauthorized("identificador ou password errados") }
+            if row.blocked { return nil, errors.unauthorized("esta conta está bloqueada") }
+            return get(row.id)
+        },
+
+        changePassword: fn(id, data) {
+            if typeof(data) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto") }
+            let issues = []
+            if typeof(data.currentPassword) != "str" { issues.push({ path: "currentPassword", message: "indique a password actual" }) }
+            for i in checkPassword(data.password) { issues.push(i) }
+            if data.passwordConfirmation != data.password { issues.push({ path: "passwordConfirmation", message: "as passwords não coincidem" }) }
+            if len(issues) > 0 { return nil, errors.validation("dados inválidos", issues) }
+            return dbx.tx(db, () => {
+                const row = db.one("SELECT password_hash FROM fogucms_up_users WHERE id = $1 FOR UPDATE", [id])?
+                if row == nil { return nil, errors.notFound() }
+                const ok = password.verify(data.currentPassword, row.password_hash)?
+                if !ok { return nil, errors.validation("dados inválidos", [{ path: "currentPassword", message: "password actual errada" }]) }
+                if data.currentPassword == data.password { return nil, errors.validation("dados inválidos", [{ path: "password", message: "tem de ser diferente da actual" }]) }
+                db.run("UPDATE fogucms_up_users SET password_hash = $2, updated_at = now() WHERE id = $1", [id, password.hash(data.password)?])?
+                return get(id)
+            })
+        },
+
+        // { page, pageSize, q?, role? } → { data, meta }
+        list: fn(opts) {
+            const page = opts.page ?? 1
+            const size = opts.pageSize ?? 25
+            let where = ["true"]
+            let params = []
+            if typeof(opts.q) == "str" && opts.q.trim() != "" {
+                params.push("%" + opts.q.trim().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%")
+                where.push(`(lower(u.username) LIKE $${len(params)} OR lower(u.email) LIKE $${len(params)})`)
+            }
+            if opts.role != nil {
+                params.push(opts.role)
+                where.push(`u.role_id = $${len(params)}`)
+            }
+            const cond = where.join(" AND ")
+            const rows = db.query(`SELECT ${COLUMNS} FROM ${FROM} WHERE ${cond} ORDER BY u.created_at DESC, u.id DESC LIMIT ${size} OFFSET ${(page - 1) * size}`, params)?
+            const total = db.one(`SELECT count(*)::int AS n FROM ${FROM} WHERE ${cond}`, params)?.n
+            const pageCount = (total + size - 1) / size
+            return { data: rows.map(toUser), meta: { pagination: { page: page, pageSize: size, pageCount: pageCount, total: total } } }, nil
+        },
+
+        // criado por um administrador; roleId: papel por omissão
+        create: fn(data, roleId) {
+            const p = check(data, "create")?
+            return insert(p, roleId)
+        },
+
+        update: fn(id, data) {
+            const p = check(data, "update")?
+            let sets = []
+            let params = [id]
+            for field, column in { username: "username", email: "email", role: "role_id", blocked: "blocked", confirmed: "confirmed" } {
+                if p.has(field) {
+                    params.push(p[field])
+                    sets.push(`${column} = $${len(params)}`)
+                }
+            }
+            if p.has("password") {
+                params.push(password.hash(p.password)?)
+                sets.push(`password_hash = $${len(params)}`)
+            }
+            if len(sets) > 0 {
+                const [n, e] = db.run(`UPDATE fogucms_up_users SET ${sets.join(", ")}, updated_at = now() WHERE id = $1`, params)
+                if e != nil { return nil, translate(e) }
+                if n == 0 { return nil, errors.notFound("utilizador não encontrado") }
+            }
+            return get(id)
+        },
+
+        remove: fn(id) {
+            const r = db.one("DELETE FROM fogucms_up_users WHERE id = $1 RETURNING id", [id])?
+            if r == nil { return nil, errors.notFound("utilizador não encontrado") }
+            return nil, nil
+        },
+    }
+}

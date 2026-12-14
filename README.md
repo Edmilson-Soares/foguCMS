@@ -4,11 +4,11 @@ CMS headless escrito em [Fogu](https://fogulang.microaitec.com/), inspirado no S
 modelos de conteúdo definidos em tempo de execução, API REST gerada automaticamente,
 Draft & Publish e um painel de administração em React.
 
-> **Estado:** fase 2. Funciona: Content-Type Builder, Content Manager,
+> **Estado:** fase 3. Funciona: Content-Type Builder, Content Manager,
 > API REST com filtros, ordenação, paginação e `populate`, relações, Draft & Publish,
-> administradores com sessões e papéis, e definições do projecto.
-> Ainda não há RBAC fino, utilizadores finais, media, i18n, webhooks, GraphQL nem
-> plugins (ver [Roadmap](#roadmap)).
+> administradores com sessões, papéis e permissões (por modelo, por campo e "só os
+> próprios"), utilizadores da API com registo, login e papéis, e definições do projecto.
+> Ainda não há media, i18n, webhooks, GraphQL nem plugins (ver [Roadmap](#roadmap)).
 
 ## Requisitos
 
@@ -76,10 +76,16 @@ curl -X POST "http://127.0.0.1:1337/api/articles?status=published" \
   -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
   -d '{"data":{"title":"Olá mundo","content":"Primeiro artigo"}}'
 
+# um modelo novo é fechado: o papel Public (id 1) passa a poder listar e ver artigos
+curl -X PUT http://127.0.0.1:1337/admin/end-user-roles/1 \
+  -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
+  -d '{"data":{"permissions":["api::article.article.find","api::article.article.findOne"]}}'
+
 curl "http://127.0.0.1:1337/api/articles?filters[title][\$containsi]=olá&sort=createdAt:desc"
 ```
 
-Ou, no painel: **Content-Type Builder → Novo modelo**, depois **Content Manager**.
+Ou, no painel: **Content-Type Builder → Novo modelo**, depois **Content Manager**, e em
+**Definições → Papéis da API → Public** escolha o que se pode ler sem sessão.
 
 ## API
 
@@ -87,12 +93,24 @@ Ou, no painel: **Content-Type Builder → Novo modelo**, depois **Content Manage
 
 | Método | Caminho | |
 |---|---|---|
-| GET | `/api/:plural` | lista (collection type) |
-| GET | `/api/:plural/:documentId` | um documento |
-| POST | `/api/:plural` | criar (administrador) |
-| PUT | `/api/:plural/:documentId` | alterar (administrador) |
-| DELETE | `/api/:plural/:documentId` | apagar (administrador) |
-| GET / PUT / DELETE | `/api/:singular` | single type |
+| GET | `/api/:plural` | lista (`find`) |
+| GET | `/api/:plural/:documentId` | um documento (`findOne`) |
+| POST | `/api/:plural` | criar (`create`) |
+| PUT | `/api/:plural/:documentId` | alterar (`update`) |
+| DELETE | `/api/:plural/:documentId` | apagar (`delete`) |
+| GET / PUT / DELETE | `/api/:singular` | single type (`find`, `update`, `delete`) |
+
+Cada pedido precisa da permissão da acção para o modelo (`<uid>.<acção>`, por exemplo
+`api::article.article.find`), e quem a dá depende do token:
+
+- **sem token**: o papel **Public** dos utilizadores da API;
+- **`Bearer fcu_…`**: o papel do utilizador da API (por omissão, **Authenticated**);
+- **`Bearer fcs_…`** ou o token de serviço: as permissões do papel do administrador
+  (`read`, `create`, `update`, `delete`; publicar com `?status=published` exige `publish`).
+
+Sem permissão, a resposta é 403. Um modelo novo começa fechado a Public e Authenticated;
+os modelos que já existiam antes da fase 3 continuaram legíveis por ambos. Num `populate`,
+um modelo relacionado que o papel não pode ler aparece só com `id` e `documentId`.
 
 - O corpo das escritas é `{ "data": { ... } }`. A resposta é `{ data, meta }`; os erros vêm em
   `{ data: null, error: { status, name, message, details } }`.
@@ -103,9 +121,30 @@ Ou, no painel: **Content-Type Builder → Novo modelo**, depois **Content Manage
     (o tamanho de página por omissão vem das definições do projecto);
   - `fields[]`;
   - `populate=*` ou `populate[rel][populate]=...`, até 5 níveis.
-- Por omissão só se vê o que está publicado. `?status=draft` exige um administrador; numa escrita,
+- Por omissão só se vê o que está publicado. `?status=draft` é só para administradores; numa escrita,
   `?status=published` publica logo.
 - Os campos `private` e `password` nunca saem na API pública.
+
+### Utilizadores da API: `/api/auth`, `/api/users`
+
+Como no Users & Permissions do Strapi (as respostas não vêm dentro de `data`):
+
+| Método | Caminho | |
+|---|---|---|
+| POST | `/api/auth/local/register` | `{ username, email, password }` → `{ jwt, user }` (papel Authenticated) |
+| POST | `/api/auth/local` | `{ identifier, password }` (email ou username) → `{ jwt, user }` |
+| POST | `/api/auth/change-password` | `{ currentPassword, password, passwordConfirmation }` → `{ jwt, user }` |
+| POST | `/api/auth/logout` | termina a sessão |
+| GET | `/api/users/me` | o utilizador da sessão, com o papel |
+
+- O campo chama-se `jwt` por compatibilidade com os clientes do Strapi, mas o token é opaco
+  (`fcu_…`, 30 dias): pode ser revogado, e só o SHA-256 fica na base de dados.
+- O registo público pode fechar-se em **Definições → Geral** (`allowRegister`).
+- Bloquear uma conta ou mudar-lhe a password termina as sessões dela; mudar a própria
+  password devolve um token novo e invalida os antigos.
+- Login e registo têm limite de tentativas (429).
+- Ainda não há recuperação de password nem confirmação por email (precisam de envio de
+  email, previsto para uma fase posterior).
 
 ### Administração: `/admin`
 
@@ -126,14 +165,46 @@ e `POST /login`. O token é o de uma sessão (`fcs_…`) ou o token de serviço.
 | POST | `/admin/users/me/sessions/revoke-others` | termina todas menos a actual |
 | GET / POST | `/admin/users` | listar e convidar administradores (super-admin) |
 | PUT / DELETE | `/admin/users/:id` | alterar papel, estado ou password, ou apagar (super-admin) |
-| GET / PUT | `/admin/settings` | `projectName`, `defaultPageSize`; alterar só super-admin |
+| GET / PUT | `/admin/settings` | `projectName`, `defaultPageSize`, `allowRegister`; alterar só super-admin |
 
 - As sessões duram 12 horas, ou 30 dias com `remember`. Só se guarda o SHA-256 do token.
 - O login tem limite de tentativas: 5 seguidas por email e depois 1 por minuto (devolve 429).
-- Papéis: **super-admin** (tudo, incluindo o Content-Type Builder, administradores e
-  definições), **editor** e **author** (conteúdos). As permissões finas chegam na fase 3.
 - Não é possível ficar sem nenhum super-admin activo, nem desactivar ou apagar a própria conta.
 - Desactivar um administrador ou mudar-lhe a password termina as sessões dele.
+
+**Papéis e permissões dos administradores**
+
+| Método | Caminho | |
+|---|---|---|
+| GET | `/admin/users/me/permissions` | `{ superAdmin, permissions }` do administrador da sessão |
+| GET / POST | `/admin/roles` | listar e criar papéis (super-admin) |
+| GET / PUT / DELETE | `/admin/roles/:code` | ver, alterar (nome, descrição, permissões) ou apagar |
+
+Uma permissão é `{ action, subject, fields, ownOnly }`:
+
+- `action`: `read`, `create`, `update`, `delete` ou `publish` (publicar e despublicar);
+- `subject`: o uid de um modelo, ou `*` para todos, incluindo os que vierem a ser criados.
+  A permissão de um modelo concreto sobrepõe-se à de `*`;
+- `fields`: os atributos que a permissão cobre (`null` = todos). Na leitura, os outros não
+  aparecem; na escrita, são ignorados, como no Strapi;
+- `ownOnly`: só documentos criados pelo próprio administrador.
+
+Papéis de origem: **super-admin** (tudo; não guarda permissões nem se altera), **editor**
+(todos os conteúdos, publica) e **author** (cria, e lê, altera e apaga só o que criou; não
+publica). O Content-Type Builder, os administradores, os papéis e os utilizadores da API são
+só para super-admins. Um papel com administradores não se apaga.
+
+**Utilizadores da API** (super-admin)
+
+| Método | Caminho | |
+|---|---|---|
+| GET / POST | `/admin/end-users` | listar (`page`, `pageSize`, `q`, `role`) e criar |
+| GET / PUT / DELETE | `/admin/end-users/:id` | ver, alterar (`role`, `blocked`, `confirmed`, `password`…) ou apagar |
+| GET / POST | `/admin/end-user-roles` | listar e criar papéis |
+| GET / PUT / DELETE | `/admin/end-user-roles/:id` | ver, alterar (`permissions: ["<uid>.<acção>"]`) ou apagar |
+
+Public e Authenticated não se apagam; os utilizadores de um papel apagado passam para
+Authenticated. Apagar um modelo apaga as permissões (de administradores e da API) sobre ele.
 
 **Conteúdo**
 
@@ -141,11 +212,11 @@ e `POST /login`. O token é o de uma sessão (`fcs_…`) ou o token de serviço.
   - listar, obter e ver o histórico;
   - `POST /plan`, que mostra o SQL sem alterar nada;
   - criar, alterar e apagar. Alterações destrutivas (apagar campos, mudar tipos) são recusadas sem `?force=true`.
-- `content-manager/:uid`:
+- `content-manager/:uid` (segundo as permissões do papel; as entradas trazem `createdBy`):
   - CRUD de rascunhos;
   - `/:documentId/actions/(publish|unpublish|discard)`;
   - `/actions/(bulk-delete|bulk-publish|bulk-unpublish)`.
-- `dashboard`: contagens.
+- `dashboard`: contagens dos modelos que o administrador pode ler.
 
 ### Saúde
 
@@ -155,6 +226,8 @@ e `POST /login`. O token é o de uma sessão (`fcs_…`) ou o token de serviço.
 
 - Cada documento tem um `documentId` (UUID v7) em `fogucms_documents`, e até duas linhas na
   tabela do modelo (`ct_<nome>`): o rascunho (`published_at IS NULL`) e a versão publicada.
+  `fogucms_documents` guarda também quem criou e quem alterou por último o documento
+  (`created_by_id`, `updated_by_id`), que servem à condição "só os próprios".
 - As relações apontam para `documentId`:
   - as `xToOne` guardam-se numa coluna `<campo>_document_id`;
   - as `xToMany` numa tabela de junção `rel_*` com posição;
@@ -170,7 +243,8 @@ core/         erros, base de dados, migrações, eventos, nomes SQL
 modules/
   schemas/    definição, validação e DDL dos modelos (Content-Type Builder)
   content/    consultas, validação e serviço de documentos
-  admin/      administradores, sessões e definições
+  admin/      administradores, sessões, papéis, permissões e definições
+  users/      utilizadores da API e os seus papéis
 api/          REST pública e API de administração
 migrations/   SQL do sistema
 tests/        testes (PostgreSQL real)
@@ -181,7 +255,7 @@ admin/        painel: React + TanStack Router (rotas em src/routes) + HeroUI v3 
 
 ```sh
 export FOGUCMS_TEST_DATABASE_URL=postgres://postgres:lab@127.0.0.1:5432/fogucms_test
-fogu test tests --timeout 60s      # 59 testes
+fogu test tests --timeout 60s      # 74 testes
 FOGU_ENGINE=vm fogu test tests      # também noutro motor
 fogu check app core modules api tests
 
@@ -213,7 +287,7 @@ O código contorna problemas conhecidos desta versão do runtime:
 | 0 | Auditoria do Fogu | feita (relatórios fora deste repositório) |
 | 1 | Núcleo, modelos, REST, Draft & Publish, painel | **feita** |
 | 2 | Administradores, sessões, settings | **feita** |
-| 3 | Utilizadores finais, RBAC, permissões por campo | |
+| 3 | Utilizadores finais, RBAC, permissões por campo | **feita** |
 | 4 | Media Library (upload para disco/S3, miniaturas) | |
 | 5 | i18n, componentes, dynamic zones, webhooks, releases | |
 | 6 | Plugins, GraphQL | |

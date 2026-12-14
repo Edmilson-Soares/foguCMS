@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { createFileRoute, redirect, useRouter } from "@tanstack/react-router";
+import { Link, createFileRoute, redirect, useRouter } from "@tanstack/react-router";
 import { Button, FieldError, Input, Label, Modal, TextField, toast } from "@heroui/react";
 import { KeyRound, Pencil, Trash2, UserPlus, Wand2 } from "lucide-react";
 import { Page } from "../../../components/AppShell";
@@ -10,18 +10,19 @@ import { RoleBadge, StrengthMeter, UserAvatar } from "../../../components/ui-acc
 import { api } from "../../../lib/api";
 import { describe, fieldErrors } from "../../../lib/errors";
 import { relativeTime } from "../../../lib/format";
-import { fullName, generatePassword, isSuperAdmin, ROLE_META } from "../../../lib/session";
-import type { AdminUser, Role } from "../../../lib/types";
+import { fullName, generatePassword, isSuperAdmin } from "../../../lib/session";
+import type { AdminRole, AdminUser, Role } from "../../../lib/types";
 
 export const Route = createFileRoute("/_app/settings/users")({
   beforeLoad: ({ context }) => {
     if (!isSuperAdmin(context.me)) throw redirect({ to: "/settings" });
   },
-  loader: () => api.users(),
+  loader: async () => {
+    const [users, roles] = await Promise.all([api.users(), api.roles()]);
+    return { users, roles };
+  },
   component: Users,
 });
-
-const ROLES: Role[] = ["super-admin", "editor", "author"];
 
 interface Draft {
   firstname: string;
@@ -32,7 +33,7 @@ interface Draft {
   password: string;
 }
 
-function UserDialog({ user, isOpen, onClose }: { user: AdminUser | null; isOpen: boolean; onClose: () => void }) {
+function UserDialog({ user, roles, isOpen, onClose }: { user: AdminUser | null; roles: AdminRole[]; isOpen: boolean; onClose: () => void }) {
   const router = useRouter();
   const isNew = user === null;
   const [d, setD] = useState<Draft>(() =>
@@ -96,13 +97,18 @@ function UserDialog({ user, isOpen, onClose }: { user: AdminUser | null; isOpen:
             </TextField>
 
             <div>
-              <div className="mb-2 text-[13px] font-medium">Papel</div>
+              <div className="mb-2 flex items-baseline justify-between gap-3">
+                <span className="text-[13px] font-medium">Papel</span>
+                <Link to="/settings/roles" className="text-[12px] text-muted transition-colors hover:text-foreground" onClick={onClose}>
+                  Gerir papéis →
+                </Link>
+              </div>
               <CardChoice
                 label="Papel"
                 value={d.role}
                 onChange={(r) => set("role", r)}
                 columns={2}
-                options={ROLES.map((r) => ({ id: r, title: ROLE_META[r].label, description: ROLE_META[r].description }))}
+                options={roles.map((r) => ({ id: r.code, title: r.name, description: r.description || "Papel personalizado." }))}
               />
               {errors.role ? <p className="mt-1 text-[12px] text-danger">{errors.role}</p> : null}
             </div>
@@ -117,9 +123,7 @@ function UserDialog({ user, isOpen, onClose }: { user: AdminUser | null; isOpen:
                   error={errors.password}
                   description="Gerada automaticamente; pode alterá-la. A pessoa pode mudá-la no perfil."
                 />
-                <div className="flex items-center gap-2">
-                  <StrengthMeter password={d.password} />
-                </div>
+                <StrengthMeter password={d.password} />
                 <div className="flex gap-1">
                   <Button size="sm" variant="ghost" onPress={() => set("password", generatePassword())}>
                     <Wand2 size={14} /> Gerar outra
@@ -167,7 +171,7 @@ function UserDialog({ user, isOpen, onClose }: { user: AdminUser | null; isOpen:
 }
 
 function Users() {
-  const users = Route.useLoaderData();
+  const { users, roles } = Route.useLoaderData();
   const { me } = Route.useRouteContext();
   const router = useRouter();
   const [editing, setEditing] = useState<{ user: AdminUser | null } | null>(null);
@@ -202,7 +206,7 @@ function Users() {
       />
 
       <div className="overflow-hidden rounded-[14px] bg-surface shadow-surface">
-        <div className="grid grid-cols-[1fr_130px_110px_130px_76px] gap-4 border-b border-separator px-5 py-2.5 text-[12px] font-medium text-muted">
+        <div className="grid grid-cols-[1fr_160px_110px_130px_76px] gap-4 border-b border-separator px-5 py-2.5 text-[12px] font-medium text-muted">
           <span>Nome</span>
           <span>Papel</span>
           <span>Estado</span>
@@ -212,7 +216,7 @@ function Users() {
         {users.map((u, i) => (
           <div
             key={u.id}
-            className={`group grid grid-cols-[1fr_130px_110px_130px_76px] items-center gap-4 px-5 py-3 transition-colors hover:bg-surface-secondary/60 ${i > 0 ? "border-t border-separator" : ""}`}
+            className={`group grid grid-cols-[1fr_160px_110px_130px_76px] items-center gap-4 px-5 py-3 transition-colors hover:bg-surface-secondary/60 ${i > 0 ? "border-t border-separator" : ""}`}
           >
             <div className="flex min-w-0 items-center gap-3">
               <UserAvatar user={u} size={34} />
@@ -224,8 +228,8 @@ function Users() {
                 <div className="truncate text-[12.5px] text-muted">{u.email}</div>
               </div>
             </div>
-            <span>
-              <RoleBadge role={u.role} />
+            <span className="min-w-0 truncate">
+              <RoleBadge role={u.role} name={u.roleName ?? roles.find((r) => r.code === u.role)?.name} />
             </span>
             <span className={`flex items-center gap-1.5 text-[13px] ${u.isActive ? "" : "text-muted"}`}>
               <span className={`size-1.5 rounded-full ${u.isActive ? "bg-emerald-500" : "bg-zinc-400"}`} />
@@ -240,7 +244,7 @@ function Users() {
         ))}
       </div>
 
-      {editing ? <UserDialog key={editing.user?.id ?? "new"} user={editing.user} isOpen onClose={() => setEditing(null)} /> : null}
+      {editing ? <UserDialog key={editing.user?.id ?? "new"} user={editing.user} roles={roles} isOpen onClose={() => setEditing(null)} /> : null}
 
       <Modal.Backdrop isOpen={removing !== null} onOpenChange={(o) => !o && setRemoving(null)}>
         <Modal.Container>

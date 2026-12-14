@@ -8,6 +8,8 @@ import * as errors from "../../core/errors.fg"
 export const DEFAULTS = {
     projectName: "FoguCMS",
     defaultPageSize: 25,
+    // registo público de utilizadores da API em /api/auth/local/register
+    allowRegister: true,
 }
 
 fn validate(data) {
@@ -26,6 +28,10 @@ fn validate(data) {
         const v = data.defaultPageSize
         if typeof(v) != "int" || v < 1 || v > 100 { issues.push({ path: "defaultPageSize", message: "inteiro entre 1 e 100" }) }
         else { out.defaultPageSize = v }
+    }
+    if data.has("allowRegister") {
+        if typeof(data.allowRegister) != "bool" { issues.push({ path: "allowRegister", message: "tem de ser true ou false" }) }
+        else { out.allowRegister = data.allowRegister }
     }
     if len(issues) > 0 { return nil, errors.validation("definições inválidas", issues) }
     return out, nil

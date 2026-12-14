@@ -1,8 +1,8 @@
 // Campos dinâmicos do editor de entradas.
 import { useEffect, useState } from "react";
 import { Description, FieldError, Input, Label, Switch, TextArea, TextField } from "@heroui/react";
-import { Link2, X } from "lucide-react";
-import { api } from "../../lib/api";
+import { Link2, Lock, X } from "lucide-react";
+import { ApiError, api } from "../../lib/api";
 import { TYPE_META } from "../../lib/attributes";
 import { notifyError } from "../../lib/errors";
 import { entryLabel, isToOne } from "../../lib/format";
@@ -72,27 +72,53 @@ function hintFor(a: Attribute, isNew: boolean): string | undefined {
   return undefined;
 }
 
-function FieldLabel({ a }: { a: Attribute }) {
+function FieldLabel({ a, readOnly }: { a: Attribute; readOnly?: boolean }) {
   return (
     <Label className="flex items-center gap-1.5">
       <span>{a.name}</span>
       {a.private ? <span className="rounded bg-default px-1 text-[10px] font-medium text-muted uppercase">privado</span> : null}
+      {readOnly ? (
+        <span
+          className="inline-flex items-center gap-1 rounded bg-default px-1 text-[10px] font-medium text-muted uppercase"
+          title="O seu papel não deixa alterar este campo"
+        >
+          <Lock size={9} /> só leitura
+        </span>
+      ) : null}
     </Label>
   );
 }
 
-function RelationField({ attr, value, onChange, error }: { attr: Attribute; value: unknown; onChange: (v: unknown) => void; error?: string }) {
+function RelationField({
+  attr,
+  value,
+  onChange,
+  error,
+  readOnly,
+}: {
+  attr: Attribute;
+  value: unknown;
+  onChange: (v: unknown) => void;
+  error?: string;
+  readOnly?: boolean;
+}) {
   const [options, setOptions] = useState<Entry[] | null>(null);
   const [target, setTarget] = useState<Definition | undefined>();
+  // o papel pode não ler o modelo relacionado: mostram-se só os ids
+  const [denied, setDenied] = useState(false);
 
   useEffect(() => {
     if (!attr.target || attr.mappedBy) return;
-    Promise.all([api.contentType(attr.target), api.entries(attr.target, { pagination: { pageSize: 100 }, sort: "updatedAt:desc" })])
-      .then(([ct, r]) => {
-        setTarget(ct.definition);
-        setOptions(r.data);
-      })
-      .catch(notifyError);
+    api.contentType(attr.target).then((ct) => setTarget(ct.definition), notifyError);
+    api.entries(attr.target, { pagination: { pageSize: 100 }, sort: "updatedAt:desc" }).then(
+      (r) => setOptions(r.data),
+      (e) => {
+        if (e instanceof ApiError && e.status === 403) {
+          setDenied(true);
+          setOptions([]);
+        } else notifyError(e);
+      },
+    );
   }, [attr.target, attr.mappedBy]);
 
   if (attr.mappedBy) {
@@ -112,16 +138,25 @@ function RelationField({ attr, value, onChange, error }: { attr: Attribute; valu
     return e ? entryLabel(target, e) : id.slice(0, 8) + "…";
   };
 
+  const locked = readOnly || denied;
+  const describeTarget = denied ? `Sem acesso a ${target?.displayName ?? attr.target}` : target ? `Liga a ${target.displayName}` : "A carregar…";
+
   if (isToOne(attr)) {
+    const current = (value as string) || "";
+    const known = (options ?? []).some((o) => o.documentId === current);
     return (
       <SelectField
         label={attr.name}
-        value={(value as string) || ""}
+        value={current}
         onChange={onChange}
-        options={[{ id: "", label: "Nenhum" }, ...(options ?? []).map((o) => ({ id: o.documentId, label: entryLabel(target, o) }))]}
-        description={target ? `Liga a ${target.displayName}` : "A carregar…"}
+        options={[
+          { id: "", label: "Nenhum" },
+          ...(current && !known ? [{ id: current, label: label(current) }] : []),
+          ...(options ?? []).map((o) => ({ id: o.documentId, label: entryLabel(target, o) })),
+        ]}
+        description={readOnly ? "O seu papel não deixa alterar este campo" : describeTarget}
         error={error}
-        isDisabled={!options}
+        isDisabled={!options || locked}
       />
     );
   }
@@ -130,31 +165,39 @@ function RelationField({ attr, value, onChange, error }: { attr: Attribute; valu
   const available = (options ?? []).filter((o) => !selected.includes(o.documentId));
   return (
     <div className="flex flex-col gap-2">
-      <FieldLabel a={attr} />
+      <FieldLabel a={attr} readOnly={readOnly} />
       <div className="flex min-h-11 flex-wrap items-center gap-1.5 rounded-xl bg-field p-1.5 shadow-field">
         {selected.length === 0 ? <span className="px-2 text-[13px] text-muted">Nenhuma ligação</span> : null}
         {selected.map((id) => (
           <span key={id} className="inline-flex items-center gap-1 rounded-lg bg-ember-500/10 py-1 pr-1 pl-2.5 text-[13px] text-ember-700 dark:text-ember-300">
             {label(id)}
-            <button
-              type="button"
-              aria-label={`Remover ${label(id)}`}
-              onClick={() => onChange(selected.filter((x) => x !== id))}
-              className="flex size-5 items-center justify-center rounded-md hover:bg-ember-500/15"
-            >
-              <X size={12} />
-            </button>
+            {locked ? (
+              <span className="w-1" />
+            ) : (
+              <button
+                type="button"
+                aria-label={`Remover ${label(id)}`}
+                onClick={() => onChange(selected.filter((x) => x !== id))}
+                className="flex size-5 items-center justify-center rounded-md hover:bg-ember-500/15"
+              >
+                <X size={12} />
+              </button>
+            )}
           </span>
         ))}
       </div>
-      <SelectField
-        value=""
-        placeholder={options ? (available.length ? `Adicionar ${target?.displayName ?? ""}…` : "Todas as entradas já estão ligadas") : "A carregar…"}
-        options={available.map((o) => ({ id: o.documentId, label: entryLabel(target, o) }))}
-        onChange={(id) => id && onChange([...selected, id])}
-        isDisabled={!options || available.length === 0}
-        className="max-w-xs"
-      />
+      {locked ? (
+        <span className="text-[12px] text-muted">{readOnly ? "O seu papel não deixa alterar este campo" : describeTarget}</span>
+      ) : (
+        <SelectField
+          value=""
+          placeholder={options ? (available.length ? `Adicionar ${target?.displayName ?? ""}…` : "Todas as entradas já estão ligadas") : "A carregar…"}
+          options={available.map((o) => ({ id: o.documentId, label: entryLabel(target, o) }))}
+          onChange={(id) => id && onChange([...selected, id])}
+          isDisabled={!options || available.length === 0}
+          className="max-w-xs"
+        />
+      )}
       {error ? <span className="text-[12px] text-danger">{error}</span> : null}
     </div>
   );
@@ -166,26 +209,31 @@ export function EntryField({
   onChange,
   error,
   isNew,
+  readOnly,
 }: {
   attr: Attribute;
   value: unknown;
   onChange: (v: unknown) => void;
   error?: string;
   isNew: boolean;
+  // o papel do administrador não deixa alterar o campo
+  readOnly?: boolean;
 }) {
-  if (attr.type === "relation") return <RelationField attr={attr} value={value} onChange={onChange} error={error} />;
+  if (attr.type === "relation") return <RelationField attr={attr} value={value} onChange={onChange} error={error} readOnly={readOnly} />;
 
   if (attr.type === "boolean") {
     return (
       <div className="flex flex-col gap-1.5">
-        <FieldLabel a={attr} />
+        <FieldLabel a={attr} readOnly={readOnly} />
         <div className="flex h-10 items-center gap-3">
-          <Switch isSelected={!!value} onChange={onChange} aria-label={attr.name}>
-            <Switch.Control>
-              <Switch.Thumb />
-            </Switch.Control>
+          <Switch isSelected={!!value} onChange={onChange} isDisabled={readOnly}>
+            <Switch.Content aria-label={attr.name}>
+              <Switch.Control>
+                <Switch.Thumb />
+              </Switch.Control>
+            </Switch.Content>
           </Switch>
-          <span className="cursor-pointer text-[13.5px] select-none" onClick={() => onChange(!value)}>
+          <span className={`text-[13.5px] select-none ${readOnly ? "text-muted" : "cursor-pointer"}`} onClick={() => !readOnly && onChange(!value)}>
             {value ? "Sim" : "Não"}
           </span>
         </div>
@@ -202,6 +250,8 @@ export function EntryField({
         options={[...(attr.required ? [] : [{ id: "", label: "Nenhum" }]), ...(attr.enum ?? []).map((o) => ({ id: o, label: o }))]}
         error={error}
         isRequired={attr.required}
+        isDisabled={readOnly}
+        description={readOnly ? "O seu papel não deixa alterar este campo" : undefined}
       />
     );
   }
@@ -216,7 +266,7 @@ export function EntryField({
     integer: "number",
     float: "number",
   };
-  const hint = hintFor(attr, isNew);
+  const hint = readOnly ? undefined : hintFor(attr, isNew);
   const mono = attr.type === "uid" || attr.type === "json";
   return (
     <TextField
@@ -224,16 +274,20 @@ export function EntryField({
       onChange={onChange}
       isInvalid={!!error}
       isRequired={attr.required}
+      isReadOnly={readOnly}
       type={multiline ? undefined : (inputType[attr.type] ?? "text")}
     >
-      <FieldLabel a={attr} />
+      <FieldLabel a={attr} readOnly={readOnly} />
       {multiline ? (
-        <TextArea rows={attr.type === "text" ? 3 : attr.type === "json" ? 8 : 12} className={mono ? "font-mono text-[12.5px]" : "leading-relaxed"} />
+        <TextArea
+          rows={attr.type === "text" ? 3 : attr.type === "json" ? 8 : 12}
+          className={`${mono ? "font-mono text-[12.5px]" : "leading-relaxed"} ${readOnly ? "text-foreground/70" : ""}`}
+        />
       ) : (
         <Input
           step={attr.type === "float" ? "any" : undefined}
-          className={mono ? "font-mono text-[13px]" : undefined}
-          placeholder={TYPE_META[attr.type].label}
+          className={`${mono ? "font-mono text-[13px]" : ""} ${readOnly ? "text-foreground/70" : ""}`}
+          placeholder={readOnly ? undefined : TYPE_META[attr.type].label}
         />
       )}
       {error ? <FieldError>{error}</FieldError> : hint ? <Description>{hint}</Description> : null}

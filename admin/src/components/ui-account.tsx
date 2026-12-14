@@ -1,5 +1,5 @@
 import type { AdminUser, Role } from "../lib/types";
-import { ROLE_META, initials, passwordStrength } from "../lib/session";
+import { initials, passwordStrength, roleMeta } from "../lib/session";
 
 export function UserAvatar({ user, size = 32 }: { user: Pick<AdminUser, "firstname" | "lastname">; size?: number }) {
   return (
@@ -13,8 +13,8 @@ export function UserAvatar({ user, size = 32 }: { user: Pick<AdminUser, "firstna
   );
 }
 
-export function RoleBadge({ role }: { role: Role }) {
-  const m = ROLE_META[role];
+export function RoleBadge({ role, name }: { role: Role; name?: string }) {
+  const m = roleMeta(role, name);
   return <span className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[11.5px] font-medium ${m.tone}`}>{m.label}</span>;
 }
 

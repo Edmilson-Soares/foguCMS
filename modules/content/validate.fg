@@ -191,7 +191,10 @@ export fn input(schema, data, mode) {
     }
     if mode == "create" {
         for a in schema.attributes {
-            if a.type == "relation" || values.has(a.name) { continue }
+            if a.type == "relation" { continue }
+            // um uid vazio (null) também se gera a partir do campo de origem
+            const emptyUid = a.type == "uid" && values.has(a.name) && values[a.name] == nil
+            if values.has(a.name) && !emptyUid { continue }
             if a.default != nil {
                 const [x, msg] = scalar(a, a.default)
                 if msg == nil { values[a.name] = x }
