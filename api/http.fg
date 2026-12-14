@@ -1,0 +1,57 @@
+// Respostas, corpo dos pedidos e autenticação provisória.
+import web from "fogu:web"
+import crypto from "fogu:crypto"
+import log from "fogu:log"
+import * as errors from "../core/errors.fg"
+import * as qs from "./qs.fg"
+
+export fn ok(data, meta = nil, status = 200) {
+    return web.json({ data: data, meta: meta ?? {} }, { status: status })
+}
+
+export fn fail(ctx, e) {
+    const [status, body] = errors.toHttp(e)
+    if status >= 500 {
+        log.error("erro no pedido", { method: ctx.method, path: ctx.path, msg: e.message })
+    }
+    return web.json(body, { status: status })
+}
+
+// corpo { data: {...} }
+export fn data(ctx) {
+    const [body, e] = ctx.req.json()
+    if e != nil { return nil, errors.badRequest("o corpo tem de ser JSON válido") }
+    if typeof(body) != "map" || typeof(body.data) != "map" {
+        return nil, errors.badRequest("o corpo tem de ser { \"data\": { ... } }")
+    }
+    return body.data, nil
+}
+
+export fn params(ctx) {
+    return qs.parse(ctx.query)
+}
+
+// Token provisório (FOGUCMS_ADMIN_TOKEN) até à autenticação da fase 2.
+// Comparação em tempo constante.
+export fn hasToken(ctx, token) {
+    const h = ctx.headers["authorization"]
+    if typeof(h) != "str" || !h.starts_with("Bearer ") { return false }
+    return crypto.equal(h.slice(7), token)
+}
+
+export fn requireToken(token) {
+    return (ctx) => {
+        if !hasToken(ctx, token) {
+            return fail(ctx, errors.unauthorized())
+        }
+    }
+}
+
+// handler(ctx) devolve (resposta, erro): o erro vira a resposta normalizada
+export fn handle(handler) {
+    return (ctx) => {
+        const [res, e] = handler(ctx)
+        if e != nil { return fail(ctx, e) }
+        return res
+    }
+}

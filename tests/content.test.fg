@@ -1,0 +1,196 @@
+import { test, describe, expect, beforeAll, afterAll } from "fogu:test"
+import sync from "fogu:sync"
+import * as apoio from "./apoio.fg"
+import * as schemas from "../modules/schemas/service.fg"
+import * as content from "../modules/content/service.fg"
+import * as events from "../core/events.fg"
+
+const PUBLIC = { admin: false, status: "published" }
+const ADMIN = { admin: true, status: "draft" }
+
+describe("documentos", () => {
+    let db = nil
+    let svc = nil
+    let docs = nil
+    let article = nil
+    let category = nil
+    let tag = nil
+    let ids = {}
+
+    beforeAll(() => {
+        db = apoio.freshDb()?
+        svc = schemas.create(db)
+        svc.reload()?
+        svc.create(apoio.CATEGORY_PLAIN)?
+        svc.create(apoio.TAG)?
+        svc.create(apoio.ARTICLE)?
+        svc.update("api::category.category", apoio.CATEGORY, false)?
+        docs = content.create(db, svc, events.create())
+        article = svc.get("api::article.article")
+        category = svc.get("api::category.category")
+        tag = svc.get("api::tag.tag")
+    })
+    afterAll(() => db.close())
+
+    test("um modelo sem rascunhos publica ao criar", () => {
+        ids.tagA = docs.create(tag, { label: "fogu" })?
+        ids.tagB = docs.create(tag, { label: "cms" })?
+        const r = docs.find(tag, {}, PUBLIC)?
+        expect(r.data.map((x) => x.label)).toEqual(["fogu", "cms"])
+        expect(r.meta.pagination).toEqual({ page: 1, pageSize: 25, pageCount: 1, total: 2 })
+    })
+
+    test("um rascunho não aparece na API pública", () => {
+        ids.news = docs.create(category, { name: "Notícias" })?
+        ids.first = docs.create(article, { title: "Olá, Fogu!", content: "corpo", category: ids.news, tags: [ids.tagA, ids.tagB] })?
+        expect(docs.find(article, {}, PUBLIC)?.data).toHaveLength(0)
+        const draft = docs.findOne(article, ids.first, {}, ADMIN)?
+        expect(draft.title).toBe("Olá, Fogu!")
+        expect(draft.slug).toBe("ola-fogu")
+        expect(draft.views).toBe(0)
+        expect(draft.status).toBe("draft")
+    })
+
+    test("publicar exige os campos obrigatórios", () => {
+        const id = docs.create(article, { content: "sem título" })?
+        const [_r, e] = docs.publish(article, id)
+        expect(e.data.name).toBe("ValidationError")
+        expect(e.data.details.errors[0].path).toEqual(["title"])
+        docs.delete(article, id)?
+    })
+
+    test("publicar copia o rascunho e as relações", () => {
+        docs.publish(category, ids.news)?
+        docs.publish(article, ids.first)?
+        const pub = docs.findOne(article, ids.first, { populate: "*" }, PUBLIC)?
+        expect(pub.title).toBe("Olá, Fogu!")
+        expect(pub.category.name).toBe("Notícias")
+        expect(pub.tags.map((t) => t.label)).toEqual(["fogu", "cms"])
+        expect(pub.status).toBeNil()
+    })
+
+    test("editar o rascunho não muda a versão publicada", () => {
+        docs.update(article, ids.first, { title: "Título novo", tags: { disconnect: [ids.tagB] } })?
+        const pub = docs.findOne(article, ids.first, { populate: ["tags"] }, PUBLIC)?
+        expect(pub.title).toBe("Olá, Fogu!")
+        expect(pub.tags).toHaveLength(2)
+        const draft = docs.findOne(article, ids.first, { populate: ["tags"] }, ADMIN)?
+        expect(draft.title).toBe("Título novo")
+        expect(draft.tags.map((t) => t.label)).toEqual(["fogu"])
+        expect(draft.status).toBe("modified")
+    })
+
+    test("descartar o rascunho repõe a versão publicada", () => {
+        docs.discardDraft(article, ids.first)?
+        const draft = docs.findOne(article, ids.first, { populate: ["tags"] }, ADMIN)?
+        expect(draft.title).toBe("Olá, Fogu!")
+        expect(draft.tags).toHaveLength(2)
+        expect(draft.status).toBe("published")
+    })
+
+    test("o lado inverso de uma relação lê-se no outro modelo", () => {
+        const c = docs.findOne(category, ids.news, { populate: { articles: { fields: ["title"] } } }, PUBLIC)?
+        expect(c.articles.map((a) => a.title)).toEqual(["Olá, Fogu!"])
+        expect(c.articles[0].content).toBeNil()
+    })
+
+    test("um valor repetido num campo único é um erro de validação", () => {
+        const [_r, e] = docs.create(article, { title: "Olá, Fogu!" })
+        expect(e.data.name).toBe("ValidationError")
+        expect(e.data.details.errors[0]).toEqual({ path: ["title"], message: "tem de ser único" })
+    })
+
+    test("uma relação para um documento de outro modelo é recusada", () => {
+        const [_r, e] = docs.create(article, { title: "x", category: ids.tagA })
+        expect(e.data.name).toBe("ValidationError")
+        expect(e.data.details.errors[0].path).toEqual(["category"])
+    })
+
+    test("valida tipos, enumerações e atributos desconhecidos", () => {
+        const [_r, e] = docs.create(article, { title: 5, views: -1, section: "sport", nope: 1 })
+        const paths = e.data.details.errors.map((x) => x.path[0])
+        for p in ["title", "views", "section", "nope"] { expect(paths).toContain(p) }
+    })
+
+    test("filtros, ordenação e paginação", () => {
+        for i in 0..5 {
+            const id = docs.create(article, { title: `Artigo ${i}`, views: i * 10, section: if i % 2 == 0 { "news" } else { "opinion" } })?
+            docs.publish(article, id)?
+        }
+        const f = (params) => docs.find(article, params, PUBLIC)?.data.map((x) => x.title)
+        expect(f({ filters: { title: { "$containsi": "ARTIGO" } }, sort: "views:desc", pagination: { pageSize: "2" } })).toEqual(["Artigo 4", "Artigo 3"])
+        expect(f({ filters: { "$or": { "0": { views: { "$lt": "10" } }, "1": { views: { "$gte": "40" } } } }, sort: ["views:asc"] })).toEqual(["Olá, Fogu!", "Artigo 0", "Artigo 4"])
+        expect(f({ filters: { section: { "$in": ["opinion"] } }, sort: "title" })).toEqual(["Artigo 1", "Artigo 3"])
+        expect(f({ filters: { category: { name: { "$eq": "Notícias" } } } })).toEqual(["Olá, Fogu!"])
+        expect(f({ filters: { tags: { label: "cms" } } })).toEqual(["Olá, Fogu!"])
+        expect(f({ filters: { title: { "$contains": "%" } } })).toEqual([])
+        const r = docs.find(article, { pagination: { page: "2", pageSize: "4" } }, PUBLIC)?
+        expect(r.meta.pagination).toEqual({ page: 2, pageSize: 4, pageCount: 2, total: 6 })
+    })
+
+    test("filtros e ordenação inválidos são erros 400", () => {
+        for params in [
+            { filters: { nope: "x" } },
+            { filters: { views: { "$regex": "x" } } },
+            { filters: { views: "abc" } },
+            { sort: "title; DROP TABLE x" },
+            { sort: "title:sideways" },
+            { pagination: { pageSize: "1000" } },
+            { populate: "nope" },
+        ] {
+            const [_r, e] = docs.find(article, params, PUBLIC)
+            expect(e.data.status).toBe(400)
+        }
+    })
+
+    test("despublicar tira o documento da API pública", () => {
+        docs.unpublish(article, ids.first)?
+        expect(docs.findOne(article, ids.first, {}, PUBLIC)?).toBeNil()
+        expect(docs.findOne(article, ids.first, {}, ADMIN)?.status).toBe("draft")
+        const [_r, e] = docs.unpublish(article, ids.first)
+        expect(e.data.status).toBe(400)
+    })
+
+    test("apagar o alvo de uma relação deixa-a vazia", () => {
+        docs.delete(category, ids.news)?
+        const draft = docs.findOne(article, ids.first, { populate: "*" }, ADMIN)?
+        expect(draft.category).toBeNil()
+        expect(draft.tags).toHaveLength(2)
+    })
+
+    test("ler depois de alterar o modelo (comandos preparados em cache)", () => {
+        for _i in 0..8 { docs.find(tag, { populate: "*" }, PUBLIC)? }
+        for _i in 0..8 { docs.find(article, { populate: "*" }, ADMIN)? }
+        let next = apoio.TAG.deepClone()
+        next.attributes.push({ name: "color", type: "string" })
+        svc.update("api::tag.tag", next, false)?
+        tag = svc.get("api::tag.tag")
+        article = svc.get("api::article.article")
+        for _i in 0..8 {
+            const r = docs.find(tag, {}, PUBLIC)?
+            expect(r.data[0].color).toBeNil()
+            docs.find(article, { populate: "*" }, ADMIN)?
+        }
+        const id = docs.create(tag, { label: "nova", color: "azul" })?
+        expect(docs.findOne(tag, id, {}, PUBLIC)?.color).toBe("azul")
+    })
+
+    test("publicações simultâneas do mesmo documento não se cruzam", () => {
+        const id = docs.create(article, { title: "Concorrência" })?
+        let wg = sync.WaitGroup()
+        let failures = []
+        for i in 0..20 {
+            wg.add(1)
+            fg fn(n) {
+                defer wg.done()
+                const [_r, e] = if n % 2 == 0 { docs.publish(article, id) } else { docs.update(article, id, { content: `v${n}` }, { publish: true }) }
+                if e != nil { failures.push(e.message) }
+            }(i)
+        }
+        wg.wait()
+        expect(failures).toEqual([])
+        const rows = db.query("SELECT published_at IS NULL AS draft FROM ct_article WHERE document_id = $1", [id])?
+        expect(len(rows)).toBe(2)
+        expect(db.one("SELECT 1 AS v")?.v).toBe(1)
+    })
+})

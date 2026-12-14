@@ -1,0 +1,13 @@
+{
+  "name": "fogucms",
+  "version": "0.1.0",
+  "description": "FoguCMS — headless CMS in Fogu",
+  "entry": "app/main.fg",
+  "scripts": {
+    "start": "fogu run app/main.fg",
+    "dev": "fogu --watch app/main.fg",
+    "test": "fogu test tests --timeout 60s",
+    "check": "fogu check app core modules api tests"
+  },
+  "dependencies": {}
+}

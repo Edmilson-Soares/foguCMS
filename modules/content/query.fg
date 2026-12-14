@@ -1,0 +1,370 @@
+// Parâmetros de consulta (filters, sort, pagination, fields, populate) → SQL.
+//
+// Os valores vão sempre como parâmetros ($n). Os nomes de colunas e tabelas vêm
+// do esquema compilado, nunca do pedido: um nome pedido só serve para escolher
+// um atributo que já existe.
+import regex from "fogu:regex"
+import time from "fogu:time"
+import * as errors from "../../core/errors.fg"
+import { q } from "../../core/ident.fg"
+
+const MAX_DEPTH = 5
+const MAX_PAGE_SIZE = 100
+const DEFAULT_PAGE_SIZE = 25
+const DIGITS = regex.compile("^[0-9]{1,9}$")?
+const INTEGER = regex.compile("^-?[0-9]{1,18}$")?
+const NUMBER = regex.compile("^-?[0-9]{1,30}(\\.[0-9]{1,30})?$")?
+const UUID = regex.compile("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")?
+
+// campos de sistema que se podem filtrar e ordenar
+export const SYSTEM = {
+    id: { column: "id", type: "integer" },
+    documentId: { column: "document_id", type: "uuid" },
+    createdAt: { column: "created_at", type: "datetime" },
+    updatedAt: { column: "updated_at", type: "datetime" },
+    publishedAt: { column: "published_at", type: "datetime" },
+}
+
+const COMPARE = { "$eq": "=", "$ne": "<>", "$lt": "<", "$lte": "<=", "$gt": ">", "$gte": ">=" }
+const LIKE = {
+    "$contains": ["%", "%", false, false], "$notContains": ["%", "%", false, true],
+    "$containsi": ["%", "%", true, false], "$notContainsi": ["%", "%", true, true],
+    "$startsWith": ["", "%", false, false], "$startsWithi": ["", "%", true, false],
+    "$endsWith": ["%", "", false, false], "$endsWithi": ["%", "", true, false],
+}
+const TEXT_TYPES = ["string", "text", "richtext", "email", "uid", "enumeration"]
+
+export fn isUuid(v) { return typeof(v) == "str" && UUID.test(v) }
+
+// um mapa com chaves 0, 1, 2… (de filters[$or][0]…) é uma lista
+export fn asList(v) {
+    if typeof(v) == "list" { return v }
+    if typeof(v) != "map" { return [v] }
+    let keys = v.keys()
+    if len(keys) == 0 || !keys.all((k) => DIGITS.test(k)) { return [v] }
+    let pairs = keys.map((k) => [int(k)?, k]).sort((a, b) => a[0] - b[0])
+    return pairs.map((p) => v[p[1]])
+}
+
+// Contexto de construção: parâmetros e aliases de uma consulta.
+export fn builder() {
+    let st = { params: [], aliases: 0 }
+    return {
+        add: fn(v) {
+            st.params.push(v)
+            return "$" + str(len(st.params))
+        },
+        alias: fn() {
+            st.aliases += 1
+            return "t" + str(st.aliases)
+        },
+        params: fn() { return st.params },
+    }
+}
+
+// condição de estado de uma linha: rascunho ou publicada
+export fn statusCond(schema, alias, status) {
+    if !schema.draftAndPublish || status == "published" { return `${alias}.published_at IS NOT NULL` }
+    return `${alias}.published_at IS NULL`
+}
+
+fn filterable(schema, name, admin) {
+    if SYSTEM.has(name) { return SYSTEM[name] }
+    const a = schema.byName[name]
+    if a == nil { return nil }
+    if a.type == "password" || a.type == "json" { return nil }
+    if a.private && !admin { return nil }
+    return a
+}
+
+// valor do pedido (texto, quase sempre) → valor para o parâmetro
+fn coerce(field, v, path) {
+    const t = field.type
+    if v == nil { return nil, nil }
+    if t == "integer" || t == "biginteger" {
+        if typeof(v) == "int" { return v, nil }
+        if typeof(v) == "str" && INTEGER.test(v) { return int(v)?, nil }
+        return nil, errors.badRequest(`${path}: número inteiro esperado`)
+    }
+    if t == "float" {
+        if typeof(v) == "int" || typeof(v) == "float" { return float(v), nil }
+        if typeof(v) == "str" && NUMBER.test(v) { return float(v), nil }
+        return nil, errors.badRequest(`${path}: número esperado`)
+    }
+    if t == "decimal" {
+        if typeof(v) == "int" || typeof(v) == "float" { return str(v), nil }
+        if typeof(v) == "str" && NUMBER.test(v) { return v, nil }
+        return nil, errors.badRequest(`${path}: número esperado`)
+    }
+    if t == "boolean" {
+        if typeof(v) == "bool" { return v, nil }
+        if v == "true" { return true, nil }
+        if v == "false" { return false, nil }
+        return nil, errors.badRequest(`${path}: true ou false`)
+    }
+    if t == "uuid" {
+        if isUuid(v) { return v, nil }
+        return nil, errors.badRequest(`${path}: documentId inválido`)
+    }
+    if t == "date" || t == "datetime" || t == "time" {
+        if typeof(v) != "str" { return nil, errors.badRequest(`${path}: data em texto ISO 8601`) }
+        if t != "time" {
+            const [_d, e] = time.parse(v)
+            if e != nil { return nil, errors.badRequest(`${path}: data inválida`) }
+        }
+        return v, nil
+    }
+    if typeof(v) != "str" { return str(v), nil }
+    return v, nil
+}
+
+fn escapeLike(s) {
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+}
+
+fn truthy(v) { return v == true || v == "true" }
+
+// condição para um campo e o seu valor (escalar, lista ou mapa de operadores)
+fn fieldCond(b, col, field, value, path) {
+    if typeof(value) != "map" {
+        if typeof(value) == "list" { return fieldCond(b, col, field, { "$in": value }, path) }
+        return fieldCond(b, col, field, { "$eq": value }, path)
+    }
+    let parts = []
+    const text = TEXT_TYPES.contains(field.type)
+    for op, v in value {
+        const p = `${path}.${op}`
+        if COMPARE.has(op) {
+            if v == nil || v == "null" {
+                parts.push(if op == "$eq" { `${col} IS NULL` } else if op == "$ne" { `${col} IS NOT NULL` } else { "FALSE" })
+                continue
+            }
+            const x = coerce(field, v, p)?
+            parts.push(`${col} ${COMPARE[op]} ${b.add(x)}`)
+        } else if op == "$eqi" || op == "$nei" {
+            if !text { return nil, errors.badRequest(`${p}: só para texto`) }
+            const x = coerce(field, v, p)?
+            parts.push(`lower(${col}) ${if op == "$eqi" { "=" } else { "<>" }} lower(${b.add(x)})`)
+        } else if LIKE.has(op) {
+            if !text { return nil, errors.badRequest(`${p}: só para texto`) }
+            if typeof(v) != "str" { return nil, errors.badRequest(`${p}: texto esperado`) }
+            const spec = LIKE[op]
+            const pre = spec[0]
+            const post = spec[1]
+            const ci = spec[2]
+            const neg = spec[3]
+            const pattern = b.add(pre + escapeLike(v) + post)
+            const target = if ci { `lower(${col})` } else { col }
+            const pat = if ci { `lower(${pattern})` } else { pattern }
+            parts.push(`${if neg { "NOT " } else { "" }}(${target} LIKE ${pat} ESCAPE '\\')`)
+        } else if op == "$in" || op == "$notIn" {
+            let xs = []
+            for item in asList(v) { xs.push(coerce(field, item, p)?) }
+            if len(xs) == 0 {
+                parts.push(if op == "$in" { "FALSE" } else { "TRUE" })
+                continue
+            }
+            if len(xs) > 500 { return nil, errors.badRequest(`${p}: no máximo 500 valores`) }
+            parts.push(if op == "$in" { `${col} = ANY(${b.add(xs)})` } else { `NOT (${col} = ANY(${b.add(xs)}))` })
+        } else if op == "$null" {
+            parts.push(if truthy(v) { `${col} IS NULL` } else { `${col} IS NOT NULL` })
+        } else if op == "$notNull" {
+            parts.push(if truthy(v) { `${col} IS NOT NULL` } else { `${col} IS NULL` })
+        } else if op == "$between" {
+            const xs = asList(v)
+            if len(xs) != 2 { return nil, errors.badRequest(`${p}: dois valores`) }
+            const lo = coerce(field, xs[0], p)?
+            const hi = coerce(field, xs[1], p)?
+            parts.push(`${col} BETWEEN ${b.add(lo)} AND ${b.add(hi)}`)
+        } else {
+            return nil, errors.badRequest(`${p}: operador desconhecido`)
+        }
+    }
+    if len(parts) == 0 { return "TRUE", nil }
+    return "(" + parts.join(" AND ") + ")", nil
+}
+
+// Condição SQL dos filtros de um modelo, sobre o alias `alias`.
+// `ctx`: { registry, status, admin }. Devolve (sql, erro).
+export fn filters(b, schema, alias, value, ctx, path = "filters", depth = 0) {
+    if value == nil { return "TRUE", nil }
+    if depth > MAX_DEPTH { return nil, errors.badRequest(`${path}: demasiado fundo`) }
+    if typeof(value) != "map" { return nil, errors.badRequest(`${path}: objecto esperado`) }
+    let parts = []
+    for key, v in value {
+        const p = `${path}.${key}`
+        if key == "$and" || key == "$or" {
+            let subs = []
+            for i, item in asList(v) {
+                subs.push(filters(b, schema, alias, item, ctx, `${p}[${i}]`, depth + 1)?)
+            }
+            if len(subs) == 0 { continue }
+            parts.push("(" + subs.join(if key == "$and" { " AND " } else { " OR " }) + ")")
+            continue
+        }
+        if key == "$not" {
+            parts.push("NOT " + filters(b, schema, alias, v, ctx, p, depth + 1)?)
+            continue
+        }
+        const field = filterable(schema, key, ctx.admin)
+        if field == nil { return nil, errors.badRequest(`${p}: campo desconhecido ou que não se pode filtrar`) }
+        if field.type == "relation" {
+            parts.push(relationCond(b, schema, alias, field, v, ctx, p, depth)?)
+            continue
+        }
+        parts.push(fieldCond(b, `${alias}.${q(field.column)}`, field, v, p)?)
+    }
+    if len(parts) == 0 { return "TRUE", nil }
+    return parts.join(" AND "), nil
+}
+
+fn relationCond(b, schema, alias, field, v, ctx, p, depth) {
+    const r = field.relation
+    const target = ctx.registry.get(r.target)
+    // filters[category][$null]=true
+    if typeof(v) == "map" && len(v) == 1 && (v.has("$null") || v.has("$notNull")) && r.column != nil {
+        const isNull = if v.has("$null") { truthy(v["$null"]) } else { !truthy(v["$notNull"]) }
+        return `${alias}.${q(r.column)} ${if isNull { "IS NULL" } else { "IS NOT NULL" }}`, nil
+    }
+    const s = b.alias()
+    const nested = filters(b, target, s, v, ctx, p, depth + 1)?
+    const st = statusCond(target, s, ctx.status)
+    if r.column != nil {
+        return `${alias}.${q(r.column)} IN (SELECT ${s}.document_id FROM ${q(target.table)} ${s} WHERE ${st} AND ${nested})`, nil
+    }
+    if r.joinTable != nil {
+        const j = b.alias()
+        return `EXISTS (SELECT 1 FROM ${q(r.joinTable)} ${j} JOIN ${q(target.table)} ${s} ON ${s}.document_id = ${j}.target_document_id AND ${st} WHERE ${j}.entry_id = ${alias}.id AND ${nested})`, nil
+    }
+    // lado inverso: a relação está guardada no outro modelo
+    const owner = target.byName[r.mappedBy].relation
+    if owner.column != nil {
+        return `EXISTS (SELECT 1 FROM ${q(target.table)} ${s} WHERE ${s}.${q(owner.column)} = ${alias}.document_id AND ${st} AND ${nested})`, nil
+    }
+    const j = b.alias()
+    return `EXISTS (SELECT 1 FROM ${q(owner.joinTable)} ${j} JOIN ${q(target.table)} ${s} ON ${s}.id = ${j}.entry_id AND ${st} WHERE ${j}.target_document_id = ${alias}.document_id AND ${nested})`, nil
+}
+
+// sort=title:asc, sort[0]=title:desc, sort=title,id:desc
+export fn sort(schema, alias, value, admin) {
+    if value == nil { return `${alias}.id ASC`, nil }
+    let items = []
+    for item in asList(value) {
+        if typeof(item) != "str" { return nil, errors.badRequest("sort: texto esperado") }
+        for part in item.split(",") { items.push(part.trim()) }
+    }
+    if len(items) > 10 { return nil, errors.badRequest("sort: no máximo 10 campos") }
+    let out = []
+    for item in items {
+        const bits = item.split(":")
+        const name = bits[0]
+        const dir = if len(bits) > 1 { bits[1].lower() } else { "asc" }
+        if dir != "asc" && dir != "desc" { return nil, errors.badRequest(`sort: direcção inválida em ${item}`) }
+        const field = filterable(schema, name, admin)
+        if field == nil || field.type == "relation" { return nil, errors.badRequest(`sort: não se pode ordenar por ${name}`) }
+        out.push(`${alias}.${q(field.column)} ${dir.upper()}`)
+    }
+    out.push(`${alias}.id ASC`)
+    return out.join(", "), nil
+}
+
+fn positiveInt(v, name) {
+    if typeof(v) == "int" && v >= 0 { return v, nil }
+    if typeof(v) == "str" && DIGITS.test(v) { return int(v)?, nil }
+    return nil, errors.badRequest(`pagination.${name}: inteiro maior ou igual a 0`)
+}
+
+// pagination[page] e pagination[pageSize], ou pagination[start] e pagination[limit]
+export fn pagination(value) {
+    const p = value ?? {}
+    if typeof(p) != "map" { return nil, errors.badRequest("pagination: objecto esperado") }
+    const withCount = p.withCount != false && p.withCount != "false"
+    if p.start != nil || p.limit != nil {
+        const start = positiveInt(p.start ?? 0, "start")?
+        const limit = positiveInt(p.limit ?? DEFAULT_PAGE_SIZE, "limit")?
+        if limit < 1 || limit > MAX_PAGE_SIZE { return nil, errors.badRequest(`pagination.limit: de 1 a ${MAX_PAGE_SIZE}`) }
+        return { mode: "offset", start: start, limit: limit, offset: start, withCount: withCount }, nil
+    }
+    const page = positiveInt(p.page ?? 1, "page")?
+    const size = positiveInt(p.pageSize ?? DEFAULT_PAGE_SIZE, "pageSize")?
+    if page < 1 { return nil, errors.badRequest("pagination.page: a partir de 1") }
+    if size < 1 || size > MAX_PAGE_SIZE { return nil, errors.badRequest(`pagination.pageSize: de 1 a ${MAX_PAGE_SIZE}`) }
+    return { mode: "page", page: page, pageSize: size, limit: size, offset: (page - 1) * size, withCount: withCount }, nil
+}
+
+export fn meta(p, total) {
+    if p.mode == "offset" {
+        return { start: p.start, limit: p.limit, total: total }
+    }
+    let pageCount = 0
+    if total != nil { pageCount = (total + p.pageSize - 1) / p.pageSize }
+    return { page: p.page, pageSize: p.pageSize, pageCount: pageCount, total: total }
+}
+
+// fields=title,slug ou fields[0]=title → atributos escalares pedidos (nil = todos)
+export fn fields(schema, value, admin) {
+    if value == nil { return nil, nil }
+    let names = []
+    for item in asList(value) {
+        if typeof(item) != "str" { return nil, errors.badRequest("fields: texto esperado") }
+        for part in item.split(",") { names.push(part.trim()) }
+    }
+    let out = {}
+    for name in names {
+        if SYSTEM.has(name) { continue }
+        const a = schema.byName[name]
+        if a == nil || a.type == "relation" || a.type == "password" || (a.private && !admin) {
+            return nil, errors.badRequest(`fields: campo desconhecido: ${name}`)
+        }
+        out[name] = true
+    }
+    return out, nil
+}
+
+// populate=*, populate=a,b, populate[0]=a, populate[a]=true,
+// populate[a][fields][0]=x, populate[a][populate]=…  → { nome: parâmetros | {} }
+export fn populate(schema, value, admin, depth = 0) {
+    if value == nil { return {}, nil }
+    if depth > MAX_DEPTH { return nil, errors.badRequest("populate: demasiado fundo") }
+    let out = {}
+    let relationNames = schema.attributes.filter((a) => a.type == "relation" && (!a.private || admin)).map((a) => a.name)
+    let take = fn(name, params) {
+        const a = schema.byName[name]
+        if a == nil || a.type != "relation" || (a.private && !admin) {
+            return errors.badRequest(`populate: relação desconhecida: ${name}`)
+        }
+        out[name] = params
+        return nil
+    }
+    if typeof(value) == "str" {
+        if value == "*" {
+            for n in relationNames { out[n] = {} }
+            return out, nil
+        }
+        for part in value.split(",") {
+            const e = take(part.trim(), {})
+            if e != nil { return nil, e }
+        }
+        return out, nil
+    }
+    if typeof(value) == "list" || (typeof(value) == "map" && asList(value)[0] != value) {
+        for item in asList(value) {
+            const sub = populate(schema, item, admin, depth)?
+            out = out.merge(sub)
+        }
+        return out, nil
+    }
+    if typeof(value) != "map" { return nil, errors.badRequest("populate: valor inválido") }
+    for name, params in value {
+        if params == true || params == "true" || params == "*" {
+            const e = take(name, {})
+            if e != nil { return nil, e }
+        } else if typeof(params) == "map" {
+            const e = take(name, params)
+            if e != nil { return nil, e }
+        } else {
+            return nil, errors.badRequest(`populate.${name}: valor inválido`)
+        }
+    }
+    return out, nil
+}

@@ -1,0 +1,65 @@
+// Apoio aos testes: base de dados de teste, limpa a cada ficheiro.
+// FOGUCMS_TEST_DATABASE_URL tem de apontar para uma base só de testes:
+// o schema public é apagado.
+import * as dbx from "../core/db.fg"
+import * as migrate from "../core/migrate.fg"
+
+export const URL = Fogu.env.FOGUCMS_TEST_DATABASE_URL ?? "postgres://postgres:lab@127.0.0.1:18833/fogucms_test"
+export const TOKEN = "token-de-teste-com-mais-de-32-caracteres!"
+
+export fn freshDb() {
+    if !URL.contains("test") { panic("FOGUCMS_TEST_DATABASE_URL tem de ser uma base de testes (o nome tem de conter 'test')") }
+    const db = dbx.open(URL, 4)?
+    db.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public")?
+    migrate.run(db, "migrations")?
+    return db, nil
+}
+
+export const CATEGORY = {
+    kind: "collectionType",
+    singularName: "category",
+    pluralName: "categories",
+    displayName: "Category",
+    attributes: [
+        { name: "name", type: "string", required: true, unique: true, maxLength: 80 },
+        { name: "articles", type: "relation", relation: "oneToMany", target: "api::article.article", mappedBy: "category" },
+    ],
+}
+
+export const CATEGORY_PLAIN = {
+    kind: "collectionType",
+    singularName: "category",
+    pluralName: "categories",
+    displayName: "Category",
+    attributes: [
+        { name: "name", type: "string", required: true, unique: true, maxLength: 80 },
+    ],
+}
+
+export const ARTICLE = {
+    kind: "collectionType",
+    singularName: "article",
+    pluralName: "articles",
+    displayName: "Article",
+    draftAndPublish: true,
+    attributes: [
+        { name: "title", type: "string", required: true, unique: true, maxLength: 255 },
+        { name: "slug", type: "uid", targetField: "title" },
+        { name: "content", type: "richtext" },
+        { name: "views", type: "integer", min: 0, default: 0 },
+        { name: "section", type: "enumeration", enum: ["news", "opinion"] },
+        { name: "category", type: "relation", relation: "manyToOne", target: "api::category.category" },
+        { name: "tags", type: "relation", relation: "manyToMany", target: "api::tag.tag" },
+    ],
+}
+
+export const TAG = {
+    kind: "collectionType",
+    singularName: "tag",
+    pluralName: "tags",
+    displayName: "Tag",
+    draftAndPublish: false,
+    attributes: [
+        { name: "label", type: "string", required: true },
+    ],
+}

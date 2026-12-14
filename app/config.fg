@@ -1,0 +1,41 @@
+// Configuração a partir do ambiente. Devolve (cfg, erro); nunca pára o programa.
+import regex from "fogu:regex"
+
+fn text(env, name, fallback) {
+    const v = env[name]
+    if v == nil || v == "" { return fallback }
+    return v
+}
+
+fn integer(env, name, fallback, min, max) {
+    const v = env[name]
+    if v == nil || v == "" { return fallback, nil }
+    if !regex.matches(v, "[0-9]{1,9}") { return nil, error(`${name} tem de ser um número inteiro`) }
+    const n = int(v)?
+    if n < min || n > max { return nil, error(`${name} tem de estar entre ${min} e ${max}`) }
+    return n, nil
+}
+
+export fn load(env) {
+    const url = text(env, "FOGUCMS_DATABASE_URL", nil)
+    if url == nil { return nil, error("falta FOGUCMS_DATABASE_URL") }
+    if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
+        return nil, error("FOGUCMS_DATABASE_URL tem de ser um URL postgres://")
+    }
+    const token = text(env, "FOGUCMS_ADMIN_TOKEN", nil)
+    if token == nil || len(token) < 32 {
+        return nil, error("FOGUCMS_ADMIN_TOKEN tem de ter 32 caracteres ou mais")
+    }
+    const port = integer(env, "FOGUCMS_PORT", 1337, 1, 65535)?
+    const pool = integer(env, "FOGUCMS_DB_POOL", 10, 1, 200)?
+    return {
+        databaseUrl: url,
+        pool: pool,
+        host: text(env, "FOGUCMS_HOST", "127.0.0.1"),
+        port: port,
+        maxBody: text(env, "FOGUCMS_MAX_BODY", "10mb"),
+        adminToken: token,
+        // origens do painel administrativo (ex.: http://localhost:5173), separadas por vírgulas
+        corsOrigins: text(env, "FOGUCMS_CORS_ORIGINS", "").split(",").map((o) => o.trim()).filter((o) => o != ""),
+    }, nil
+}

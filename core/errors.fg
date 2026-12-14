@@ -1,0 +1,32 @@
+// Erros do domínio. Um erro do CMS é um `error` com `data = { status, name, details }`.
+// Qualquer outro erro é interno: a mensagem vai para o log, nunca para o cliente.
+
+export fn fail(status, name, message, details = nil) {
+    return error(message, { status: status, name: name, details: details ?? {} })
+}
+
+export fn badRequest(message, details = nil) { return fail(400, "BadRequestError", message, details) }
+export fn validation(message, errors) { return fail(400, "ValidationError", message, { errors: errors }) }
+export fn unauthorized(message = "autenticação necessária") { return fail(401, "UnauthorizedError", message) }
+export fn forbidden(message = "acesso recusado") { return fail(403, "ForbiddenError", message) }
+export fn notFound(message = "não encontrado") { return fail(404, "NotFoundError", message) }
+export fn conflict(message, details = nil) { return fail(409, "ConflictError", message, details) }
+
+// true quando o erro é do domínio (tem status)
+export fn isDomain(e) {
+    return e != nil && typeof(e.data) == "map" && typeof(e.data.status) == "int"
+}
+
+// Corpo e estado HTTP de um erro, no formato { data: null, error: {...} }
+export fn toHttp(e) {
+    if isDomain(e) {
+        return e.data.status, {
+            data: nil,
+            error: { status: e.data.status, name: e.data.name, message: e.message, details: e.data.details },
+        }
+    }
+    return 500, {
+        data: nil,
+        error: { status: 500, name: "InternalServerError", message: "erro interno", details: {} },
+    }
+}

@@ -1,0 +1,48 @@
+// Query string com parênteses rectos → mapa encaixado.
+//   filters[title][$eq]=x&sort[0]=title:asc&populate=*
+//   → { filters: { title: { $eq: "x" } }, sort: { "0": "title:asc" }, populate: "*" }
+// Os mapas de chaves 0, 1, 2… lêem-se como listas onde é preciso (query.asList).
+// O fogu:web já entrega as chaves e os valores descodificados (ctx.query).
+import * as errors from "../core/errors.fg"
+
+const MAX_KEYS = 300
+const MAX_DEPTH = 12
+
+fn split(key) {
+    const open = key.index_of("[")
+    if open < 0 { return [key], nil }
+    let parts = [key.slice(0, open)]
+    let rest = key.slice(open)
+    while len(rest) > 0 {
+        if !rest.starts_with("[") { return nil, errors.badRequest(`parâmetro mal formado: ${key}`) }
+        const close = rest.index_of("]")
+        if close < 0 { return nil, errors.badRequest(`parâmetro mal formado: ${key}`) }
+        parts.push(rest.slice(1, close))
+        rest = rest.slice(close + 1)
+    }
+    if len(parts) > MAX_DEPTH { return nil, errors.badRequest(`parâmetro demasiado fundo: ${key}`) }
+    return parts, nil
+}
+
+export fn parse(flat) {
+    let out = {}
+    const keys = flat.keys()
+    if len(keys) > MAX_KEYS { return nil, errors.badRequest(`no máximo ${MAX_KEYS} parâmetros`) }
+    for key in keys {
+        const parts = split(key)?
+        if parts[0] == "" { return nil, errors.badRequest(`parâmetro mal formado: ${key}`) }
+        let node = out
+        for i, p in parts {
+            const last = i == len(parts) - 1
+            if last {
+                if typeof(node[p]) == "map" { return nil, errors.badRequest(`parâmetro em conflito: ${key}`) }
+                node[p] = flat[key]
+            } else {
+                if node[p] == nil { node[p] = {} }
+                if typeof(node[p]) != "map" { return nil, errors.badRequest(`parâmetro em conflito: ${key}`) }
+                node = node[p]
+            }
+        }
+    }
+    return out, nil
+}

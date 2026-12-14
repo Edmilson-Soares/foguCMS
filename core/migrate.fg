@@ -1,0 +1,35 @@
+// Migrações das tabelas de sistema: ficheiros NNN_nome.sql, aplicados por ordem,
+// cada um uma só vez, numa transacção com um lock que impede dois servidores
+// de migrar ao mesmo tempo. Um ficheiro já aplicado que mudou é um erro.
+import fs from "fogu:fs"
+import path from "fogu:path"
+import crypto from "fogu:crypto"
+import regex from "fogu:regex"
+import * as dbx from "./db.fg"
+
+const LOCK = 7164101
+
+export fn run(db, dir) {
+    const files = fs.list(dir)?
+    let names = files.filter((f) => regex.matches(f, "[0-9]{3}_[a-z0-9_]+\\.sql")).sort()
+    return dbx.tx(db, fn() {
+        db.one("SELECT pg_advisory_xact_lock($1)::text AS v", [LOCK])?
+        db.exec("CREATE TABLE IF NOT EXISTS fogucms_migrations (name text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())")?
+        const rows = db.query("SELECT name, checksum FROM fogucms_migrations")?
+        let applied = {}
+        for r in rows { applied[r.name] = r.checksum }
+        let done = []
+        for name in names {
+            const body = fs.readText(path.join(dir, name))?
+            const sum = crypto.hash("sha256", body)
+            if applied.has(name) {
+                if applied[name] != sum { return nil, error(`a migração ${name} mudou depois de aplicada`) }
+                continue
+            }
+            db.exec(body)?
+            db.run("INSERT INTO fogucms_migrations (name, checksum) VALUES ($1, $2)", [name, sum])?
+            done.push(name)
+        }
+        return done, nil
+    })
+}

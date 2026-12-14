@@ -1,0 +1,163 @@
+// Critério da fase 1: criar um modelo, criar registos e consumi-los por REST.
+import { test, describe, expect, beforeAll, afterAll } from "fogu:test"
+import json from "fogu:json"
+import * as apoio from "./apoio.fg"
+import * as server from "../app/server.fg"
+import * as schemas from "../modules/schemas/service.fg"
+import * as content from "../modules/content/service.fg"
+import * as events from "../core/events.fg"
+
+describe("API HTTP", () => {
+    let db = nil
+    let h = nil
+    const auth = { authorization: "Bearer " + apoio.TOKEN, "content-type": "application/json" }
+
+    let call = fn(method, path, body = nil, headers = auth) {
+        const r = h({ method: method, path: path, headers: headers, body: if body == nil { "" } else { json.stringify(body) } })
+        const parsed = if r.body == "" { nil } else { json.parse(r.body)? }
+        return { status: r.status, body: parsed, headers: r.headers }
+    }
+
+    beforeAll(() => {
+        db = apoio.freshDb()?
+        let registry = schemas.create(db)
+        registry.reload()?
+        const docs = content.create(db, registry, events.create())
+        const cfg = { adminToken: apoio.TOKEN, corsOrigins: [] }
+        h = server.build(cfg, db, registry, docs, { ready: true }).handler()
+    })
+    afterAll(() => db.close())
+
+    test("saúde", () => {
+        expect(call("GET", "/health/live", nil, {}).status).toBe(200)
+        expect(call("GET", "/health/ready", nil, {}).body.status).toBe("ready")
+    })
+
+    test("a API de administração exige o token", () => {
+        const r = call("GET", "/admin/content-types", nil, {})
+        expect(r.status).toBe(401)
+        expect(r.body).toEqual({ data: nil, error: { status: 401, name: "UnauthorizedError", message: "autenticação necessária", details: {} } })
+        const wrong = call("GET", "/admin/content-types", nil, { authorization: "Bearer " + "x".repeat(41) })
+        expect(wrong.status).toBe(401)
+    })
+
+    test("respostas com cabeçalhos de segurança", () => {
+        const r = call("GET", "/health/live", nil, {})
+        expect(r.headers["x-content-type-options"]).toBe("nosniff")
+    })
+
+    test("o plano mostra o SQL sem alterar nada", () => {
+        const r = call("POST", "/admin/content-types/plan", { data: apoio.CATEGORY_PLAIN })
+        expect(r.status).toBe(200)
+        expect(r.body.data.operation).toBe("create")
+        expect(r.body.data.statements[0]).toContain("CREATE TABLE \"ct_category\"")
+        expect(call("GET", "/admin/content-types").body.data).toHaveLength(0)
+    })
+
+    test("criar o modelo Article pelo Content-Type Builder", () => {
+        const article = {
+            kind: "collectionType",
+            singularName: "article",
+            pluralName: "articles",
+            displayName: "Article",
+            attributes: [
+                { name: "title", type: "string", required: true },
+                { name: "slug", type: "uid", targetField: "title" },
+                { name: "content", type: "richtext" },
+                { name: "secret", type: "string", private: true },
+            ],
+        }
+        const r = call("POST", "/admin/content-types", { data: article })
+        expect(r.status).toBe(201)
+        expect(r.body.data.uid).toBe("api::article.article")
+        const bad = call("POST", "/admin/content-types", { data: { kind: "x" } })
+        expect(bad.status).toBe(400)
+        expect(bad.body.error.name).toBe("ValidationError")
+    })
+
+    test("criar, publicar e consumir um artigo por REST", () => {
+        const created = call("POST", "/api/articles", { data: { title: "Primeiro artigo", content: "Olá", secret: "s" } })
+        expect(created.status).toBe(201)
+        const id = created.body.data.documentId
+        expect(created.body.data.slug).toBe("primeiro-artigo")
+        expect(created.body.data.publishedAt).toBeNil()
+        expect(created.body.data.secret).toBeNil()
+
+        // rascunho: invisível para o público
+        expect(call("GET", "/api/articles", nil, {}).body.data).toHaveLength(0)
+        expect(call("GET", `/api/articles/${id}`, nil, {}).status).toBe(404)
+        expect(call("GET", "/api/articles?status=draft", nil, {}).status).toBe(401)
+        expect(call("GET", "/api/articles?status=draft").body.data).toHaveLength(1)
+
+        const pub = call("POST", `/admin/content-manager/api::article.article/${id}/actions/publish`)
+        expect(pub.status).toBe(200)
+        expect(pub.body.data.status).toBe("published")
+
+        const list = call("GET", "/api/articles?filters[title][$containsi]=primeiro&sort=title:asc&fields[0]=title", nil, {})
+        expect(list.status).toBe(200)
+        expect(list.body.data.map((a) => a.title)).toEqual(["Primeiro artigo"])
+        expect(list.body.data[0].slug).toBeNil()
+        expect(list.body.meta.pagination.total).toBe(1)
+        const one = call("GET", `/api/articles/${id}`, nil, {})
+        expect(one.body.data.title).toBe("Primeiro artigo")
+        expect(one.body.data.secret).toBeNil()
+    })
+
+    test("escrever pela API REST exige o token", () => {
+        const r = call("POST", "/api/articles", { data: { title: "x" } }, { "content-type": "application/json" })
+        expect(r.status).toBe(401)
+    })
+
+    test("criar e publicar de uma vez com ?status=published", () => {
+        const r = call("POST", "/api/articles?status=published", { data: { title: "Directo" } })
+        expect(r.status).toBe(201)
+        expect(r.body.data.publishedAt).not.toBeNil()
+        expect(call("GET", "/api/articles", nil, {}).body.meta.pagination.total).toBe(2)
+    })
+
+    test("pedidos inválidos dão erros normalizados", () => {
+        expect(call("GET", "/api/nope", nil, {}).status).toBe(404)
+        expect(call("GET", "/api/articles?filters[nope]=1", nil, {}).status).toBe(400)
+        expect(call("GET", "/api/articles?filters[title]=a&filters[title][$eq]=b", nil, {}).status).toBe(400)
+        const r = h({ method: "POST", path: "/api/articles", headers: auth, body: "{nope" })
+        expect(r.status).toBe(400)
+        expect(call("POST", "/api/articles", { title: "sem data" }).status).toBe(400)
+        expect(call("GET", "/nada", nil, {}).body.error.name).toBe("NotFoundError")
+    })
+
+    test("o Content Manager vê rascunhos e campos privados", () => {
+        const r = call("GET", "/admin/content-manager/api::article.article")
+        expect(r.status).toBe(200)
+        expect(r.body.data[0].secret).toBe("s")
+        expect(r.body.data.map((a) => a.status)).toEqual(["published", "published"])
+    })
+
+    test("operações em lote", () => {
+        const ids = call("GET", "/api/articles", nil, {}).body.data.map((a) => a.documentId)
+        const r = call("POST", "/admin/content-manager/api::article.article/actions/bulk-unpublish", { documentIds: ids.concat(["00000000-0000-0000-0000-000000000000"]) })
+        expect(r.body.data.done).toHaveLength(2)
+        expect(r.body.data.failed[0].error.status).toBe(404)
+        expect(call("GET", "/api/articles", nil, {}).body.data).toHaveLength(0)
+    })
+
+    test("single types", () => {
+        const home = { kind: "singleType", singularName: "homepage", pluralName: "homepages", displayName: "Homepage", attributes: [{ name: "headline", type: "string" }] }
+        expect(call("POST", "/admin/content-types", { data: home }).status).toBe(201)
+        expect(call("GET", "/api/homepage", nil, {}).status).toBe(404)
+        expect(call("PUT", "/api/homepage?status=published", { data: { headline: "Bem-vindo" } }).status).toBe(200)
+        expect(call("PUT", "/api/homepage?status=published", { data: { headline: "Olá" } }).body.data.headline).toBe("Olá")
+        expect(call("GET", "/api/homepage", nil, {}).body.data.headline).toBe("Olá")
+        expect(db.one("SELECT count(*)::int AS n FROM fogucms_documents WHERE uid = 'api::homepage.homepage'")?.n).toBe(1)
+    })
+
+    test("dashboard", () => {
+        const r = call("GET", "/admin/dashboard")
+        expect(r.body.data.totals.documents).toBe(3)
+    })
+
+    test("apagar um modelo exige force", () => {
+        expect(call("DELETE", "/admin/content-types/api::homepage.homepage").body.error.name).toBe("DestructiveChangeError")
+        expect(call("DELETE", "/admin/content-types/api::homepage.homepage?force=true").status).toBe(200)
+        expect(call("GET", "/api/homepage", nil, {}).status).toBe(404)
+    })
+})

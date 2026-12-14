@@ -1,0 +1,464 @@
+// Documentos: ler, criar, alterar, apagar, publicar, despublicar, descartar rascunho.
+//
+// Um documento (document_id) tem até duas linhas na tabela do modelo: o rascunho
+// (published_at NULL) e a versão publicada. Editar mexe só no rascunho; publicar
+// copia o rascunho para a versão publicada, com as suas ligações. A API pública
+// lê a versão publicada, por isso uma edição não lhe chega antes de publicar.
+// Num modelo sem draftAndPublish há uma só linha, sempre publicada.
+//
+// As escritas de um documento bloqueiam a sua linha em fogucms_documents
+// (SELECT … FOR UPDATE): duas publicações simultâneas não se cruzam.
+//
+// As entradas devolvidas são árvores: uma relação populada é uma cópia do
+// documento relacionado, nunca uma referência de volta (ciclos de dados não são
+// libertados pelo runtime do Fogu).
+import crypto from "fogu:crypto"
+import password from "fogu:password"
+import * as dbx from "../../core/db.fg"
+import * as errors from "../../core/errors.fg"
+import { q } from "../../core/ident.fg"
+import * as query from "./query.fg"
+import * as validate from "./validate.fg"
+
+const MAX_POPULATE_DEPTH = 5
+
+// colunas com valor de um modelo: atributos escalares e relações xToOne do lado dono
+fn valueColumns(schema) {
+    let out = []
+    for a in schema.attributes {
+        if a.column != nil { out.push(a.column) }
+    }
+    return out
+}
+
+// Lista explícita das colunas, nunca "*": o fogu:sql guarda os comandos
+// preparados por ligação, e depois de um ALTER TABLE um "SELECT *" em cache
+// falha com "cached plan must not change result type". Com a lista, o texto
+// do SQL muda quando o modelo muda.
+fn columnsOf(schema, alias) {
+    let cols = ["id", "document_id", "created_at", "updated_at", "published_at"]
+    for c in valueColumns(schema) { cols.push(c) }
+    return cols.map((c) => `${alias}.${q(c)}`).join(", ")
+}
+
+// linha → entrada da API
+fn toEntry(schema, row, ctx, fields) {
+    let e = { id: row.id, documentId: row.document_id }
+    for a in schema.attributes {
+        if a.type == "relation" || a.type == "password" { continue }
+        if a.private && !ctx.admin { continue }
+        if fields != nil && !fields.has(a.name) { continue }
+        e[a.name] = row[a.column]
+    }
+    e.createdAt = row.created_at
+    e.updatedAt = row.updated_at
+    e.publishedAt = row.published_at
+    if ctx.admin && row.__published_updated_at != nil {
+        e.status = if row.__published_updated_at == row.updated_at { "published" } else { "modified" }
+    } else if ctx.admin {
+        e.status = if row.published_at != nil { "published" } else { "draft" }
+    }
+    return e
+}
+
+fn group(rows, key) {
+    let out = {}
+    for r in rows {
+        const k = str(r[key])
+        if !out.has(k) { out[k] = [] }
+        out[k].push(r)
+    }
+    return out
+}
+
+export fn create(db, schemas, bus) {
+    let svc = {}
+
+    // ---------------------------------------------------------------- leitura
+
+    // carrega as relações pedidas em `pop` para as linhas `rows` (entradas em `entries`)
+    let populateRows = nil
+    populateRows = fn(schema, rows, entries, pop, ctx, depth) {
+        if len(rows) == 0 || len(pop) == 0 { return nil, nil }
+        if depth > MAX_POPULATE_DEPTH { return nil, errors.badRequest("populate: demasiado fundo") }
+        for name, sub in pop {
+            const a = schema.byName[name]
+            const r = a.relation
+            const target = schemas.get(r.target)
+            const subFields = query.fields(target, sub.fields, ctx.admin)?
+            const subPop = query.populate(target, sub.populate, ctx.admin, depth + 1)?
+            let b = query.builder()
+            const s = "s0"
+            const st = query.statusCond(target, s, ctx.status)
+            const extra = query.filters(b, target, s, sub.filters, ctx, `populate.${name}.filters`)?
+            let sql = ""
+            let owners = []
+            let ownerKey = ""
+            if r.column != nil {
+                for row in rows {
+                    const v = row[r.column]
+                    if v != nil && !owners.contains(v) { owners.push(v) }
+                }
+                ownerKey = "document_id"
+                sql = `SELECT ${columnsOf(target, s)}, ${s}.document_id AS __owner FROM ${q(target.table)} ${s} WHERE ${s}.document_id = ANY(${b.add(owners)}) AND ${st} AND ${extra}`
+            } else if r.joinTable != nil {
+                owners = rows.map((x) => x.id)
+                ownerKey = "id"
+                sql = `SELECT ${columnsOf(target, s)}, j.entry_id AS __owner FROM ${q(r.joinTable)} j JOIN ${q(target.table)} ${s} ON ${s}.document_id = j.target_document_id AND ${st} WHERE j.entry_id = ANY(${b.add(owners)}) AND ${extra} ORDER BY j.entry_id, j.position`
+            } else {
+                const owner = target.byName[r.mappedBy].relation
+                owners = rows.map((x) => x.document_id)
+                ownerKey = "document_id"
+                if owner.column != nil {
+                    sql = `SELECT ${columnsOf(target, s)}, ${s}.${q(owner.column)} AS __owner FROM ${q(target.table)} ${s} WHERE ${s}.${q(owner.column)} = ANY(${b.add(owners)}) AND ${st} AND ${extra} ORDER BY ${s}.id`
+                } else {
+                    sql = `SELECT ${columnsOf(target, s)}, j.target_document_id AS __owner FROM ${q(owner.joinTable)} j JOIN ${q(target.table)} ${s} ON ${s}.id = j.entry_id AND ${st} WHERE j.target_document_id = ANY(${b.add(owners)}) AND ${extra} ORDER BY ${s}.id`
+                }
+            }
+            let found = []
+            if len(owners) > 0 { found = db.query(sql, b.params())? }
+            let foundEntries = found.map((x) => toEntry(target, x, ctx, subFields))
+            populateRows(target, found, foundEntries, subPop, ctx, depth + 1)?
+            let byOwner = {}
+            for i, x in found {
+                const k = str(x.__owner)
+                if !byOwner.has(k) { byOwner[k] = [] }
+                byOwner[k].push(foundEntries[i])
+            }
+            for i, row in rows {
+                const k = if r.column != nil { str(row[r.column]) } else { str(row[ownerKey]) }
+                const list = byOwner[k] ?? []
+                if a.relation.toOne {
+                    entries[i][name] = if len(list) > 0 { list[0] } else { nil }
+                } else {
+                    entries[i][name] = list
+                }
+            }
+        }
+        return nil, nil
+    }
+
+    // ctx: { admin: bool, status: "published" | "draft" }
+    svc.find = fn(schema, params, ctx) {
+        let b = query.builder()
+        const t = "t0"
+        const where = [query.statusCond(schema, t, ctx.status), query.filters(b, schema, t, params.filters, { registry: schemas, status: ctx.status, admin: ctx.admin })?]
+        const order = query.sort(schema, t, params.sort, ctx.admin)?
+        const page = query.pagination(params.pagination)?
+        const fields = query.fields(schema, params.fields, ctx.admin)?
+        const pop = query.populate(schema, params.populate, ctx.admin)?
+        let columns = columnsOf(schema, t)
+        let join = ""
+        if ctx.admin && schema.draftAndPublish && ctx.status == "draft" {
+            columns = columnsOf(schema, t) + ", p.updated_at AS __published_updated_at"
+            join = ` LEFT JOIN ${q(schema.table)} p ON p.document_id = ${t}.document_id AND p.published_at IS NOT NULL`
+        }
+        const cond = where.join(" AND ")
+        const rows = db.query(`SELECT ${columns} FROM ${q(schema.table)} ${t}${join} WHERE ${cond} ORDER BY ${order} LIMIT ${page.limit} OFFSET ${page.offset}`, b.params())?
+        let total = nil
+        if page.withCount {
+            total = db.one(`SELECT count(*)::int AS n FROM ${q(schema.table)} ${t} WHERE ${cond}`, b.params())?.n
+        }
+        let entries = rows.map((r) => toEntry(schema, r, ctx, fields))
+        populateRows(schema, rows, entries, pop, { registry: schemas, status: ctx.status, admin: ctx.admin }, 0)?
+        return { data: entries, meta: { pagination: query.meta(page, total) } }, nil
+    }
+
+    svc.findOne = fn(schema, documentId, params, ctx) {
+        if !query.isUuid(documentId) { return nil, nil }
+        let p = params.clone()
+        p.filters = { documentId: { "$eq": documentId } }
+        p.pagination = { page: 1, pageSize: 1, withCount: false }
+        p.sort = nil
+        const r = svc.find(schema, p, ctx)?
+        return if len(r.data) > 0 { r.data[0] } else { nil }, nil
+    }
+
+    // o documento de um single type, se existir
+    svc.singleDocument = fn(schema) {
+        const r = db.one("SELECT document_id FROM fogucms_documents WHERE uid = $1 ORDER BY created_at LIMIT 1", [schema.uid])?
+        return if r == nil { nil } else { r.document_id }, nil
+    }
+
+    // ---------------------------------------------------------------- escrita
+
+    // erro SQL → erro do domínio, quando se percebe qual foi
+    let translate = fn(schema, e) {
+        if e == nil || errors.isDomain(e) { return e }
+        const c = dbx.uniqueConstraint(e)
+        if c != nil && schema.constraints.has(c) {
+            const name = schema.constraints[c]
+            return errors.validation("há valores que já existem", [{ path: [name], message: "tem de ser único" }])
+        }
+        if dbx.isForeignKey(e) {
+            return errors.conflict("outro documento depende deste através de uma relação que impede apagá-lo")
+        }
+        return e
+    }
+
+    // os documentId das relações existem e são do modelo certo?
+    let checkTargets = fn(schema, relations) {
+        let problems = []
+        for name, op in relations {
+            const a = schema.byName[name]
+            let ids = []
+            for k in ["set", "connect"] {
+                if op[k] != nil { for id in op[k] { ids.push(id) } }
+            }
+            if len(ids) == 0 { continue }
+            const rows = db.query("SELECT document_id FROM fogucms_documents WHERE uid = $1 AND document_id = ANY($2)", [a.relation.target, ids])?
+            const found = rows.map((r) => r.document_id)
+            for id in ids {
+                if !found.contains(id) { problems.push({ path: [name], message: `documento não encontrado em ${a.relation.target}: ${id}` }) }
+            }
+        }
+        if len(problems) > 0 { return errors.validation("há relações para documentos que não existem", problems) }
+        return nil
+    }
+
+    let hashPasswords = fn(schema, values) {
+        for a in schema.attributes {
+            if a.type == "password" && values[a.name] != nil {
+                values[a.name] = password.hash(values[a.name])?
+            }
+        }
+        return nil, nil
+    }
+
+    let writeJoins = fn(schema, rowId, relations) {
+        for name, op in relations {
+            const r = schema.byName[name].relation
+            if r.joinTable == nil { continue }
+            const j = q(r.joinTable)
+            if op.set != nil {
+                db.run(`DELETE FROM ${j} WHERE entry_id = $1`, [rowId])?
+                for i, id in op.set {
+                    db.run(`INSERT INTO ${j} (entry_id, target_document_id, position) VALUES ($1, $2, $3)`, [rowId, id, i])?
+                }
+                continue
+            }
+            if len(op.disconnect) > 0 {
+                db.run(`DELETE FROM ${j} WHERE entry_id = $1 AND target_document_id = ANY($2)`, [rowId, op.disconnect])?
+            }
+            for id in op.connect {
+                db.run(`INSERT INTO ${j} (entry_id, target_document_id, position) SELECT $1, $2, COALESCE(max(position) + 1, 0) FROM ${j} WHERE entry_id = $1 ON CONFLICT DO NOTHING`, [rowId, id])?
+            }
+        }
+        return nil, nil
+    }
+
+    // pares coluna → valor a gravar
+    let assignments = fn(schema, values, relations) {
+        let cols = []
+        let vals = []
+        for a in schema.attributes {
+            if a.relation != nil {
+                if a.relation.column != nil && relations.has(a.name) {
+                    const set = relations[a.name].set
+                    cols.push(a.relation.column)
+                    vals.push(if len(set) > 0 { set[0] } else { nil })
+                }
+                continue
+            }
+            if values.has(a.name) {
+                cols.push(a.column)
+                vals.push(values[a.name])
+            }
+        }
+        return { cols: cols, vals: vals }
+    }
+
+    let insertRow = fn(schema, documentId, values, relations, published) {
+        const asg = assignments(schema, values, relations)
+        let cols = ["document_id"]
+        let marks = ["$1"]
+        let params = [documentId]
+        for i, c in asg.cols {
+            cols.push(c)
+            params.push(asg.vals[i])
+            marks.push("$" + str(len(params)))
+        }
+        const pub = if published { "now()" } else { "NULL" }
+        const r = db.one(`INSERT INTO ${q(schema.table)} (${cols.map((c) => q(c)).join(", ")}, published_at) VALUES (${marks.join(", ")}, ${pub}) RETURNING id`, params)?
+        writeJoins(schema, r.id, relations)?
+        return r.id, nil
+    }
+
+    let updateRow = fn(schema, rowId, values, relations) {
+        const asg = assignments(schema, values, relations)
+        let sets = ["updated_at = now()"]
+        let params = [rowId]
+        for i, c in asg.cols {
+            params.push(asg.vals[i])
+            sets.push(`${q(c)} = $${len(params)}`)
+        }
+        db.run(`UPDATE ${q(schema.table)} SET ${sets.join(", ")} WHERE id = $1`, params)?
+        writeJoins(schema, rowId, relations)?
+        return nil, nil
+    }
+
+    // copia uma linha (e as suas ligações) como rascunho ou como versão publicada
+    let copyRow = fn(schema, fromId, published) {
+        let cols = ["document_id", "created_at", "updated_at"]
+        for c in valueColumns(schema) { cols.push(c) }
+        const list = cols.map((c) => q(c)).join(", ")
+        const pub = if published { "now()" } else { "NULL" }
+        const r = db.one(`INSERT INTO ${q(schema.table)} (${list}, published_at) SELECT ${list}, ${pub} FROM ${q(schema.table)} WHERE id = $1 RETURNING id`, [fromId])?
+        for a in schema.attributes {
+            if a.relation == nil || a.relation.joinTable == nil { continue }
+            const j = q(a.relation.joinTable)
+            db.run(`INSERT INTO ${j} (entry_id, target_document_id, position) SELECT $1, target_document_id, position FROM ${j} WHERE entry_id = $2`, [r.id, fromId])?
+        }
+        return r.id, nil
+    }
+
+    // bloqueia o documento; erro 404 se não existir neste modelo
+    let lock = fn(schema, documentId) {
+        if !query.isUuid(documentId) { return nil, errors.notFound("documento não encontrado") }
+        const r = db.one("SELECT uid FROM fogucms_documents WHERE document_id = $1 FOR UPDATE", [documentId])?
+        if r == nil || r.uid != schema.uid { return nil, errors.notFound("documento não encontrado") }
+        return nil, nil
+    }
+
+    let rowOf = fn(schema, documentId, published) {
+        const cond = if published { "IS NOT NULL" } else { "IS NULL" }
+        return db.one(`SELECT ${columnsOf(schema, "r")} FROM ${q(schema.table)} r WHERE r.document_id = $1 AND r.published_at ${cond}`, [documentId])
+    }
+
+    let publishInTx = fn(schema, documentId) {
+        const draft = rowOf(schema, documentId, false)?
+        if draft == nil { return nil, errors.notFound("o documento não tem rascunho") }
+        const missing = validate.required(schema, draft)
+        if len(missing) > 0 { return nil, errors.validation("faltam campos obrigatórios para publicar", missing) }
+        db.run(`DELETE FROM ${q(schema.table)} WHERE document_id = $1 AND published_at IS NOT NULL`, [documentId])?
+        copyRow(schema, draft.id, true)?
+        return nil, nil
+    }
+
+    let validated = fn(schema, data, mode) {
+        const [input, errs] = validate.input(schema, data, mode)
+        if len(errs) > 0 { return nil, errors.validation("os dados não são válidos", errs) }
+        hashPasswords(schema, input.values)?
+        return input, nil
+    }
+
+    // opts: { publish: bool }
+    svc.create = fn(schema, data, opts = {}) {
+        if schema.kind == "singleType" {
+            const existing = svc.singleDocument(schema)?
+            if existing != nil { return svc.update(schema, existing, data, opts) }
+        }
+        const input = validated(schema, data, "create")?
+        const documentId = crypto.uuidv7()
+        const [_v, e] = dbx.tx(db, fn() {
+            db.run("INSERT INTO fogucms_documents (document_id, uid) VALUES ($1, $2)", [documentId, schema.uid])?
+            const bad = checkTargets(schema, input.relations)
+            if bad != nil { return nil, bad }
+            const id = insertRow(schema, documentId, input.values, input.relations, !schema.draftAndPublish)?
+            if !schema.draftAndPublish {
+                const row = db.one(`SELECT ${columnsOf(schema, "r")} FROM ${q(schema.table)} r WHERE r.id = $1`, [id])?
+                const missing = validate.required(schema, row)
+                if len(missing) > 0 { return nil, errors.validation("faltam campos obrigatórios", missing) }
+            } else if opts.publish == true {
+                publishInTx(schema, documentId)?
+            }
+            return nil, nil
+        })
+        if e != nil { return nil, translate(schema, e) }
+        bus.emit("entry.create", { uid: schema.uid, documentId: documentId })
+        if opts.publish == true || !schema.draftAndPublish { bus.emit("entry.publish", { uid: schema.uid, documentId: documentId }) }
+        return documentId, nil
+    }
+
+    svc.update = fn(schema, documentId, data, opts = {}) {
+        const input = validated(schema, data, "update")?
+        const [_v, e] = dbx.tx(db, fn() {
+            lock(schema, documentId)?
+            const row = rowOf(schema, documentId, !schema.draftAndPublish)?
+            if row == nil { return nil, errors.notFound("documento não encontrado") }
+            const bad = checkTargets(schema, input.relations)
+            if bad != nil { return nil, bad }
+            updateRow(schema, row.id, input.values, input.relations)?
+            if !schema.draftAndPublish {
+                const fresh = db.one(`SELECT ${columnsOf(schema, "r")} FROM ${q(schema.table)} r WHERE r.id = $1`, [row.id])?
+                const missing = validate.required(schema, fresh)
+                if len(missing) > 0 { return nil, errors.validation("faltam campos obrigatórios", missing) }
+            } else if opts.publish == true {
+                publishInTx(schema, documentId)?
+            }
+            return nil, nil
+        })
+        if e != nil { return nil, translate(schema, e) }
+        bus.emit("entry.update", { uid: schema.uid, documentId: documentId })
+        if opts.publish == true { bus.emit("entry.publish", { uid: schema.uid, documentId: documentId }) }
+        return documentId, nil
+    }
+
+    svc.delete = fn(schema, documentId) {
+        const [_v, e] = dbx.tx(db, fn() {
+            lock(schema, documentId)?
+            db.run("DELETE FROM fogucms_documents WHERE document_id = $1", [documentId])?
+            return nil, nil
+        })
+        if e != nil { return nil, translate(schema, e) }
+        bus.emit("entry.delete", { uid: schema.uid, documentId: documentId })
+        return documentId, nil
+    }
+
+    let needsDraftAndPublish = fn(schema) {
+        if !schema.draftAndPublish { return errors.badRequest(`o modelo ${schema.uid} não usa rascunhos`) }
+        return nil
+    }
+
+    svc.publish = fn(schema, documentId) {
+        const bad = needsDraftAndPublish(schema)
+        if bad != nil { return nil, bad }
+        const [_v, e] = dbx.tx(db, fn() {
+            lock(schema, documentId)?
+            publishInTx(schema, documentId)?
+            return nil, nil
+        })
+        if e != nil { return nil, translate(schema, e) }
+        bus.emit("entry.publish", { uid: schema.uid, documentId: documentId })
+        return documentId, nil
+    }
+
+    svc.unpublish = fn(schema, documentId) {
+        const bad = needsDraftAndPublish(schema)
+        if bad != nil { return nil, bad }
+        const [_v, e] = dbx.tx(db, fn() {
+            lock(schema, documentId)?
+            const n = db.run(`DELETE FROM ${q(schema.table)} WHERE document_id = $1 AND published_at IS NOT NULL`, [documentId])?
+            if n == 0 { return nil, errors.badRequest("o documento não está publicado") }
+            return nil, nil
+        })
+        if e != nil { return nil, translate(schema, e) }
+        bus.emit("entry.unpublish", { uid: schema.uid, documentId: documentId })
+        return documentId, nil
+    }
+
+    // o rascunho volta a ser igual à versão publicada
+    svc.discardDraft = fn(schema, documentId) {
+        const bad = needsDraftAndPublish(schema)
+        if bad != nil { return nil, bad }
+        const [_v, e] = dbx.tx(db, fn() {
+            lock(schema, documentId)?
+            const published = rowOf(schema, documentId, true)?
+            if published == nil { return nil, errors.badRequest("o documento não está publicado") }
+            db.run(`DELETE FROM ${q(schema.table)} WHERE document_id = $1 AND published_at IS NULL`, [documentId])?
+            copyRow(schema, published.id, false)?
+            return nil, nil
+        })
+        if e != nil { return nil, translate(schema, e) }
+        bus.emit("entry.update", { uid: schema.uid, documentId: documentId })
+        return documentId, nil
+    }
+
+    // contagens para o painel
+    svc.counts = fn(schema) {
+        const r = db.one(`SELECT count(*) FILTER (WHERE published_at IS NULL)::int AS drafts, count(*) FILTER (WHERE published_at IS NOT NULL)::int AS published, count(DISTINCT document_id)::int AS documents FROM ${q(schema.table)}`)?
+        return r, nil
+    }
+
+    return svc
+}

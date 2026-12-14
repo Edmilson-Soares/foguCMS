@@ -1,0 +1,195 @@
+// SQL das estruturas de um modelo e das suas alterações.
+//
+// Todos os identificadores vêm de esquemas compilados (validados por
+// definition.validate) e passam por ident.q. Nenhum valor do utilizador
+// entra no SQL gerado aqui.
+import crypto from "fogu:crypto"
+import { q } from "../../core/ident.fg"
+
+fn shortName(prefix, parts) {
+    return prefix + "_" + crypto.hash("sha256", parts.join("|")).slice(0, 20)
+}
+
+fn fkAction(onDelete) {
+    return if onDelete == "restrict" { "RESTRICT" } else { "SET NULL" }
+}
+
+fn joinFkAction(onDelete) {
+    return if onDelete == "restrict" { "RESTRICT" } else { "CASCADE" }
+}
+
+// SQL que cria o armazenamento de um atributo numa tabela que já existe
+fn addAttribute(schema, a) {
+    const t = q(schema.table)
+    let out = []
+    if a.relation != nil {
+        const r = a.relation
+        if r.column != nil {
+            out.push(`ALTER TABLE ${t} ADD COLUMN ${q(r.column)} uuid`)
+            out.push(`ALTER TABLE ${t} ADD CONSTRAINT ${q(shortName("fk", [schema.table, r.column]))} FOREIGN KEY (${q(r.column)}) REFERENCES fogucms_documents (document_id) ON DELETE ${fkAction(r.onDelete)}`)
+            out.push(`CREATE INDEX ${q(shortName("ix", [schema.table, r.column]))} ON ${t} (${q(r.column)})`)
+        } else if r.joinTable != nil {
+            const j = q(r.joinTable)
+            out.push(`CREATE TABLE ${j} (entry_id bigint NOT NULL REFERENCES ${t} (id) ON DELETE CASCADE, target_document_id uuid NOT NULL, position int NOT NULL, PRIMARY KEY (entry_id, target_document_id))`)
+            out.push(`ALTER TABLE ${j} ADD CONSTRAINT ${q(shortName("fk", [r.joinTable, "target"]))} FOREIGN KEY (target_document_id) REFERENCES fogucms_documents (document_id) ON DELETE ${joinFkAction(r.onDelete)}`)
+            out.push(`CREATE INDEX ${q(shortName("ix", [r.joinTable, "target"]))} ON ${j} (target_document_id)`)
+        }
+    } else {
+        out.push(`ALTER TABLE ${t} ADD COLUMN ${q(a.column)} ${a.sqlType}`)
+    }
+    for s in uniqueIndexes(schema, a) { out.push(s) }
+    return out
+}
+
+fn uniqueIndexes(schema, a) {
+    if a.uniqueIndexes == nil { return [] }
+    const t = q(schema.table)
+    const c = q(a.column)
+    return [
+        `CREATE UNIQUE INDEX ${q(a.uniqueIndexes[0])} ON ${t} (${c}) WHERE published_at IS NULL`,
+        `CREATE UNIQUE INDEX ${q(a.uniqueIndexes[1])} ON ${t} (${c}) WHERE published_at IS NOT NULL`,
+    ]
+}
+
+fn dropUniqueIndexes(a) {
+    if a.uniqueIndexes == nil { return [] }
+    return [`DROP INDEX IF EXISTS ${q(a.uniqueIndexes[0])}`, `DROP INDEX IF EXISTS ${q(a.uniqueIndexes[1])}`]
+}
+
+fn dropAttribute(schema, a) {
+    let out = dropUniqueIndexes(a)
+    if a.relation != nil {
+        if a.relation.column != nil { out.push(`ALTER TABLE ${q(schema.table)} DROP COLUMN ${q(a.relation.column)}`) }
+        if a.relation.joinTable != nil { out.push(`DROP TABLE ${q(a.relation.joinTable)}`) }
+    } else {
+        out.push(`ALTER TABLE ${q(schema.table)} DROP COLUMN ${q(a.column)}`)
+    }
+    return out
+}
+
+// identidade do armazenamento de uma relação: se mudar, os dados não servem
+fn relationStorage(a) {
+    const r = a.relation
+    if r.inverse { return "inverse" }
+    return `${r.kind}|${r.target}|${r.column}|${r.joinTable}`
+}
+
+// SQL que cria a tabela de um modelo novo
+export fn create(schema) {
+    const t = q(schema.table)
+    let out = [
+        `CREATE TABLE ${t} (id bigserial PRIMARY KEY, document_id uuid NOT NULL REFERENCES fogucms_documents (document_id) ON DELETE CASCADE, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), published_at timestamptz)`,
+        // no máximo uma versão de rascunho e uma publicada por documento
+        `CREATE UNIQUE INDEX ${q(shortName("doc", [schema.table, "draft"]))} ON ${t} (document_id) WHERE published_at IS NULL`,
+        `CREATE UNIQUE INDEX ${q(shortName("doc", [schema.table, "published"]))} ON ${t} (document_id) WHERE published_at IS NOT NULL`,
+    ]
+    for a in schema.attributes {
+        for s in addAttribute(schema, a) { out.push(s) }
+    }
+    return out
+}
+
+// SQL que apaga um modelo e os seus documentos
+export fn drop(schema) {
+    let out = []
+    for a in schema.attributes {
+        if a.relation != nil && a.relation.joinTable != nil { out.push(`DROP TABLE IF EXISTS ${q(a.relation.joinTable)}`) }
+    }
+    out.push(`DROP TABLE IF EXISTS ${q(schema.table)}`)
+    return out
+}
+
+// Diferenças entre duas versões de um modelo.
+// Devolve { statements, destructive: [{ path, message }], checks: [{ sql, message }] }:
+// `checks` são consultas que têm de devolver ok = true antes de aplicar.
+export fn diff(old, next) {
+    let statements = []
+    let destructive = []
+    let checks = []
+    const t = q(next.table)
+
+    for a in old.attributes {
+        if next.byName[a.name] == nil {
+            if a.relation == nil || !a.relation.inverse {
+                destructive.push({ path: a.name, message: "o atributo é removido com os seus dados" })
+            }
+            for s in dropAttribute(old, a) { statements.push(s) }
+        }
+    }
+    for a in next.attributes {
+        const before = old.byName[a.name]
+        if before == nil {
+            for s in addAttribute(next, a) { statements.push(s) }
+            continue
+        }
+        if (before.relation == nil) != (a.relation == nil) {
+            destructive.push({ path: a.name, message: `o tipo muda de ${before.type} para ${a.type}` })
+            for s in dropAttribute(old, before) { statements.push(s) }
+            for s in addAttribute(next, a) { statements.push(s) }
+            continue
+        }
+        if a.relation != nil {
+            if relationStorage(before) != relationStorage(a) {
+                if !before.relation.inverse {
+                    destructive.push({ path: a.name, message: "a relação muda de tipo ou de alvo: as ligações existentes perdem-se" })
+                }
+                for s in dropAttribute(old, before) { statements.push(s) }
+                for s in addAttribute(next, a) { statements.push(s) }
+                continue
+            }
+            if !a.relation.inverse && before.relation.onDelete != a.relation.onDelete {
+                if a.relation.column != nil {
+                    const name = q(shortName("fk", [next.table, a.relation.column]))
+                    statements.push(`ALTER TABLE ${t} DROP CONSTRAINT ${name}`)
+                    statements.push(`ALTER TABLE ${t} ADD CONSTRAINT ${name} FOREIGN KEY (${q(a.relation.column)}) REFERENCES fogucms_documents (document_id) ON DELETE ${fkAction(a.relation.onDelete)}`)
+                } else {
+                    const j = q(a.relation.joinTable)
+                    const name = q(shortName("fk", [a.relation.joinTable, "target"]))
+                    statements.push(`ALTER TABLE ${j} DROP CONSTRAINT ${name}`)
+                    statements.push(`ALTER TABLE ${j} ADD CONSTRAINT ${name} FOREIGN KEY (target_document_id) REFERENCES fogucms_documents (document_id) ON DELETE ${joinFkAction(a.relation.onDelete)}`)
+                }
+            }
+            continue
+        }
+        if before.sqlType != a.sqlType {
+            destructive.push({ path: a.name, message: `o tipo muda de ${before.type} para ${a.type}: valores que não se convertam fazem falhar a alteração` })
+            for s in dropUniqueIndexes(before) { statements.push(s) }
+            statements.push(`ALTER TABLE ${t} ALTER COLUMN ${q(a.column)} TYPE ${a.sqlType} USING ${q(a.column)}::${a.sqlType}`)
+            for s in uniqueIndexes(next, a) { statements.push(s) }
+            continue
+        }
+        if before.unique && !a.unique {
+            for s in dropUniqueIndexes(before) { statements.push(s) }
+        } else if !before.unique && a.unique {
+            // falha, e nada se altera, se já houver valores repetidos
+            for s in uniqueIndexes(next, a) { statements.push(s) }
+        }
+    }
+
+    if old.draftAndPublish && !next.draftAndPublish {
+        destructive.push({ path: "draftAndPublish", message: "os rascunhos de documentos publicados são apagados; os outros passam a publicados" })
+        statements.push(`DELETE FROM ${t} d WHERE d.published_at IS NULL AND EXISTS (SELECT 1 FROM ${t} p WHERE p.document_id = d.document_id AND p.published_at IS NOT NULL)`)
+        statements.push(`UPDATE ${t} SET published_at = now() WHERE published_at IS NULL`)
+    } else if !old.draftAndPublish && next.draftAndPublish {
+        // cada documento publicado ganha um rascunho igual, com as mesmas ligações
+        let cols = ["document_id", "created_at", "updated_at"]
+        for a in next.attributes {
+            if a.column != nil && old.byName[a.name] != nil { cols.push(a.column) }
+        }
+        const list = cols.map((c) => q(c)).join(", ")
+        statements.push(`INSERT INTO ${t} (${list}) SELECT ${list} FROM ${t} WHERE published_at IS NOT NULL`)
+        for a in next.attributes {
+            if a.relation == nil || a.relation.joinTable == nil || old.byName[a.name] == nil { continue }
+            const j = q(a.relation.joinTable)
+            statements.push(`INSERT INTO ${j} (entry_id, target_document_id, position) SELECT d.id, l.target_document_id, l.position FROM ${j} l JOIN ${t} p ON p.id = l.entry_id AND p.published_at IS NOT NULL JOIN ${t} d ON d.document_id = p.document_id AND d.published_at IS NULL`)
+        }
+    }
+
+    if old.kind == "collectionType" && next.kind == "singleType" {
+        checks.push({
+            sql: `SELECT count(DISTINCT document_id) <= 1 AS ok FROM ${t}`,
+            message: "um single type só pode ter um documento",
+        })
+    }
+    return { statements: statements, destructive: destructive, checks: checks }
+}

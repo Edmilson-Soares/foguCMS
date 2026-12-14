@@ -1,0 +1,46 @@
+// FoguCMS: arranque.
+import log from "fogu:log"
+import * as config from "./config.fg"
+import * as server from "./server.fg"
+import * as dbx from "../core/db.fg"
+import * as migrate from "../core/migrate.fg"
+import * as events from "../core/events.fg"
+import * as schemas from "../modules/schemas/service.fg"
+import * as content from "../modules/content/service.fg"
+
+fn die(what, e) {
+    log.error(what, { msg: e.message })
+    Fogu.exit(1)
+}
+
+let [cfg, ce] = config.load(Fogu.env)
+if ce != nil { die("configuração inválida", ce) }
+
+let [db, de] = dbx.open(cfg.databaseUrl, cfg.pool)
+if de != nil { die("sem ligação à base de dados", de) }
+
+let [done, me] = migrate.run(db, "migrations")
+if me != nil { die("migração falhou", me) }
+log.info("migrações", { novas: len(done) })
+
+let registry = schemas.create(db)
+let [_r, re] = registry.reload()
+if re != nil { die("não consegui carregar os modelos", re) }
+log.info("modelos", { total: len(registry.list()) })
+
+let bus = events.create()
+let docs = content.create(db, registry, bus)
+let state = { ready: true }
+let app = server.build(cfg, db, registry, docs, state)
+
+let [srv, le] = app.listen(`${cfg.host}:${cfg.port}`, { quiet: true, maxBody: cfg.maxBody })
+if le != nil { die("não consegui abrir a porta", le) }
+log.info("fogucms pronto", { url: `http://${cfg.host}:${cfg.port}` })
+
+Fogu.signal.wait()
+
+// encerramento: deixa de aceitar pedidos e responde aos que estão a meio
+state.ready = false
+srv.close()
+db.close()
+log.info("fogucms encerrado")

@@ -1,0 +1,38 @@
+// Acesso ao PostgreSQL.
+//
+// Regra do Fogu 0.8.12 (S1, confirmado): uma tarefa que acaba com a transacção
+// aberta deixa a ligação presa no pool. Por isso nenhuma rota chama db.begin()
+// directamente: usa-se sempre `tx`, que desfaz a transacção em qualquer saída.
+import sql from "fogu:sql"
+import regex from "fogu:regex"
+
+export fn open(url, pool) {
+    return sql.open(url, { pool: pool })
+}
+
+// Corre `work()` numa transacção. `work` devolve (valor, erro).
+// Dentro de uma transacção já aberta pela mesma tarefa, junta-se a ela.
+export fn tx(db, work) {
+    if db.inTransaction { return work() }
+    db.begin()?
+    defer {
+        if db.inTransaction { db.rollback() }
+    }
+    const [value, err] = work()
+    if err != nil { return nil, err }
+    db.commit()?
+    return value, nil
+}
+
+// O fogu:sql não expõe o SQLSTATE: a violação de unicidade lê-se do texto,
+// e o nome da constraint diz que campo foi.
+export fn uniqueConstraint(e) {
+    if e == nil { return nil }
+    const m = regex.find(e.message, "duplicate key value violates unique constraint \"([a-z0-9_]+)\"")
+    if m == nil { return nil }
+    return m.groups[0]
+}
+
+export fn isForeignKey(e) {
+    return e != nil && e.message.contains("violates foreign key constraint")
+}

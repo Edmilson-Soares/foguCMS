@@ -1,0 +1,130 @@
+import { test, describe, expect, beforeAll, afterAll } from "fogu:test"
+import * as apoio from "./apoio.fg"
+import * as definition from "../modules/schemas/definition.fg"
+import * as schemas from "../modules/schemas/service.fg"
+
+describe("validação das definições", () => {
+    test("uma definição correcta não tem erros", () => {
+        expect(definition.validate(apoio.CATEGORY_PLAIN, {})).toHaveLength(0)
+    })
+    test("recusa nomes e opções inválidos", () => {
+        const bad = {
+            kind: "collection",
+            singularName: "Bad Name",
+            pluralName: "x; DROP TABLE y",
+            displayName: "",
+            attributes: [
+                { name: "id", type: "string" },
+                { name: "ok", type: "nope" },
+                { name: "dup", type: "string", unique: true },
+                { name: "dup", type: "integer", minLength: 3 },
+                { name: "pic", type: "media" },
+            ],
+        }
+        const paths = definition.validate(bad, {}).map((e) => e.path)
+        for p in ["kind", "singularName", "pluralName", "displayName", "attributes[0].name", "attributes[1].type", "attributes[3].name", "attributes[3].minLength", "attributes[4].type"] {
+            expect(paths).toContain(p)
+        }
+    })
+    test("uma relação tem de apontar para um modelo que existe", () => {
+        const errs = definition.validate(apoio.ARTICLE, {})
+        expect(errs.map((e) => e.path)).toContain("attributes[5].target")
+    })
+    test("mappedBy tem de corresponder ao lado dono", () => {
+        let wrong = apoio.CATEGORY.deepClone()
+        wrong.attributes[1].mappedBy = "nope"
+        const known = { "api::article.article": apoio.ARTICLE }
+        expect(definition.validate(wrong, known).map((e) => e.path)).toContain("attributes[1].mappedBy")
+        expect(definition.validate(apoio.CATEGORY, known)).toHaveLength(0)
+    })
+    test("os nomes de constraints cabem nos 63 bytes do PostgreSQL", () => {
+        const s = definition.compile(apoio.CATEGORY_PLAIN)
+        for name, _attr in s.constraints { expect(len(name)).toBeLessThan(64) }
+        expect(s.table).toBe("ct_category")
+    })
+})
+
+describe("aplicar modelos", () => {
+    let db = nil
+    let svc = nil
+    beforeAll(() => {
+        db = apoio.freshDb()?
+        svc = schemas.create(db)
+        svc.reload()?
+    })
+    afterAll(() => db.close())
+
+    test("cria modelos com relações nos dois sentidos", () => {
+        svc.create(apoio.CATEGORY_PLAIN)?
+        svc.create(apoio.TAG)?
+        const r = svc.create(apoio.ARTICLE)?
+        expect(r.operation).toBe("create")
+        expect(r.version).toBe(1)
+        // inverso: category.articles depois de existir article.category
+        const u = svc.update("api::category.category", apoio.CATEGORY, false)?
+        expect(u.version).toBe(2)
+        expect(u.destructive).toHaveLength(0)
+        expect(svc.byRoute("articles").table).toBe("ct_article")
+        const cols = db.query("SELECT column_name FROM information_schema.columns WHERE table_name = 'ct_article' ORDER BY ordinal_position")?
+        expect(cols.map((c) => c.column_name)).toEqual(["id", "document_id", "created_at", "updated_at", "published_at", "title", "slug", "content", "views", "section", "category_document_id"])
+    })
+
+    test("um modelo repetido é um conflito", () => {
+        const [_r, e] = svc.create(apoio.TAG)
+        expect(e.data.status).toBe(409)
+    })
+
+    test("acrescentar um campo não é destrutivo", () => {
+        let next = apoio.TAG.deepClone()
+        next.attributes.push({ name: "color", type: "string" })
+        const r = svc.update("api::tag.tag", next, false)?
+        expect(r.destructive).toHaveLength(0)
+        expect(r.statements[0]).toContain("ADD COLUMN \"color\" text")
+    })
+
+    test("remover um campo exige force", () => {
+        const [_r, e] = svc.update("api::tag.tag", apoio.TAG, false)
+        expect(e.data.name).toBe("DestructiveChangeError")
+        expect(e.data.details.destructive[0].path).toBe("color")
+        const r = svc.update("api::tag.tag", apoio.TAG, true)?
+        expect(r.statements).toContain("ALTER TABLE \"ct_tag\" DROP COLUMN \"color\"")
+    })
+
+    test("uma alteração que falha a meio não muda nada", () => {
+        db.exec("INSERT INTO fogucms_documents (document_id, uid) VALUES ('00000000-0000-0000-0000-000000000001', 'api::tag.tag')")?
+        db.exec("INSERT INTO ct_tag (document_id, label, published_at) VALUES ('00000000-0000-0000-0000-000000000001', 'abc', now())")?
+        let next = apoio.TAG.deepClone()
+        next.attributes[0] = { name: "label", type: "integer", required: true }
+        const [_r, e] = svc.update("api::tag.tag", next, true)
+        expect(e.data.name).toBe("MigrationError")
+        const t = db.one("SELECT data_type FROM information_schema.columns WHERE table_name = 'ct_tag' AND column_name = 'label'")?
+        expect(t.data_type).toBe("text")
+        expect(svc.get("api::tag.tag").byName.label.type).toBe("string")
+        // a ligação voltou ao pool
+        expect(db.one("SELECT 1 AS v")?.v).toBe(1)
+    })
+
+    test("não se apaga um modelo que outro usa", () => {
+        const [_r, e] = svc.remove("api::tag.tag", true)
+        expect(e.data.status).toBe(409)
+    })
+
+    test("o singularName não muda", () => {
+        let next = apoio.TAG.deepClone()
+        next.singularName = "label"
+        const [_r, e] = svc.update("api::tag.tag", next, false)
+        expect(e.data.name).toBe("ValidationError")
+    })
+
+    test("o registo sobrevive a um reinício", () => {
+        let other = schemas.create(db)
+        other.reload()?
+        expect(len(other.list())).toBe(3)
+        expect(other.byRoute("categories").byName.articles.relation.inverse).toBe(true)
+    })
+
+    test("o histórico guarda cada versão", () => {
+        const h = svc.history("api::category.category")?
+        expect(h.map((x) => x.version)).toEqual([1, 2])
+    })
+})

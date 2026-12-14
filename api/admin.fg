@@ -1,0 +1,195 @@
+// API de administração (exige o token de administração).
+//
+// Content-Type Builder
+//   GET    /admin/content-types
+//   GET    /admin/content-types/:uid
+//   POST   /admin/content-types                    { data: definição }
+//   POST   /admin/content-types/plan               { data: definição, uid? }  (não altera nada)
+//   PUT    /admin/content-types/:uid[?force=true]  { data: definição }
+//   DELETE /admin/content-types/:uid?force=true
+//   GET    /admin/content-types/:uid/history
+//
+// Content Manager (vê rascunhos e campos privados; status por omissão: draft)
+//   GET    /admin/content-manager/:uid
+//   GET    /admin/content-manager/:uid/:documentId
+//   POST   /admin/content-manager/:uid
+//   PUT    /admin/content-manager/:uid/:documentId
+//   DELETE /admin/content-manager/:uid/:documentId
+//   POST   /admin/content-manager/:uid/:documentId/actions/(publish|unpublish|discard)
+//   POST   /admin/content-manager/:uid/actions/(bulk-delete|bulk-publish|bulk-unpublish)  { documentIds }
+//
+//   GET    /admin/dashboard
+import web from "fogu:web"
+import * as errors from "../core/errors.fg"
+import * as http from "./http.fg"
+
+const BULK_MAX = 100
+
+fn statusOf(p) {
+    const s = p.status ?? "draft"
+    if s != "published" && s != "draft" { return nil, errors.badRequest("status: published ou draft") }
+    return s, nil
+}
+
+fn definitionBody(ctx) {
+    const [body, e] = ctx.req.json()
+    if e != nil || typeof(body) != "map" || body.data == nil { return nil, errors.badRequest("o corpo tem de ser { \"data\": definição }") }
+    return body, nil
+}
+
+export fn mount(app, cfg, schemas, docs) {
+    let r = web.router()
+    r.use(http.requireToken(cfg.adminToken))
+
+    // ---------------------------------------------------------- content types
+
+    r.get("/content-types", http.handle((ctx) => {
+        return http.ok(schemas.definitions()), nil
+    }))
+
+    r.post("/content-types/plan", http.handle((ctx) => {
+        const body = definitionBody(ctx)?
+        const plan = schemas.plan(body.data, body.uid)?
+        return http.ok(plan), nil
+    }))
+
+    r.get("/content-types/:uid", http.handle((ctx) => {
+        const def = schemas.definition(ctx.params.uid)
+        if def == nil { return nil, errors.notFound() }
+        return http.ok({ uid: ctx.params.uid, definition: def }), nil
+    }))
+
+    r.get("/content-types/:uid/history", http.handle((ctx) => {
+        if schemas.definition(ctx.params.uid) == nil { return nil, errors.notFound() }
+        return http.ok(schemas.history(ctx.params.uid)?), nil
+    }))
+
+    r.post("/content-types", http.handle((ctx) => {
+        const body = definitionBody(ctx)?
+        return http.ok(schemas.create(body.data)?, nil, 201), nil
+    }))
+
+    r.put("/content-types/:uid", http.handle((ctx) => {
+        const body = definitionBody(ctx)?
+        return http.ok(schemas.update(ctx.params.uid, body.data, ctx.query.force == "true")?), nil
+    }))
+
+    r.delete("/content-types/:uid", http.handle((ctx) => {
+        return http.ok(schemas.remove(ctx.params.uid, ctx.query.force == "true")?), nil
+    }))
+
+    // ---------------------------------------------------------- content manager
+
+    let schemaOf = fn(ctx) {
+        const s = schemas.get(ctx.params.uid)
+        if s == nil { return nil, errors.notFound(`o modelo ${ctx.params.uid} não existe`) }
+        return s, nil
+    }
+
+    let entry = fn(schema, id, status) {
+        const e = docs.findOne(schema, id, { populate: "*" }, { admin: true, status: status })?
+        if e == nil && status == "draft" && !schema.draftAndPublish {
+            return docs.findOne(schema, id, { populate: "*" }, { admin: true, status: "published" })
+        }
+        return e, nil
+    }
+
+    let viewOf = fn(schema) { return if schema.draftAndPublish { "draft" } else { "published" } }
+
+    r.get("/content-manager/:uid", http.handle((ctx) => {
+        const schema = schemaOf(ctx)?
+        const p = http.params(ctx)?
+        let status = statusOf(p)?
+        if !schema.draftAndPublish { status = "published" }
+        const res = docs.find(schema, p, { admin: true, status: status })?
+        return http.ok(res.data, res.meta), nil
+    }))
+
+    r.get("/content-manager/:uid/:documentId", http.handle((ctx) => {
+        const schema = schemaOf(ctx)?
+        const p = http.params(ctx)?
+        let status = statusOf(p)?
+        if !schema.draftAndPublish { status = "published" }
+        const e = docs.findOne(schema, ctx.params.documentId, p, { admin: true, status: status })?
+        if e == nil { return nil, errors.notFound() }
+        return http.ok(e), nil
+    }))
+
+    r.post("/content-manager/:uid", http.handle((ctx) => {
+        const schema = schemaOf(ctx)?
+        const data = http.data(ctx)?
+        const id = docs.create(schema, data, {})?
+        return http.ok(entry(schema, id, viewOf(schema))?, nil, 201), nil
+    }))
+
+    r.put("/content-manager/:uid/:documentId", http.handle((ctx) => {
+        const schema = schemaOf(ctx)?
+        const data = http.data(ctx)?
+        docs.update(schema, ctx.params.documentId, data, {})?
+        return http.ok(entry(schema, ctx.params.documentId, viewOf(schema))?), nil
+    }))
+
+    r.delete("/content-manager/:uid/:documentId", http.handle((ctx) => {
+        const schema = schemaOf(ctx)?
+        docs.delete(schema, ctx.params.documentId)?
+        return nil, nil
+    }))
+
+    r.post("/content-manager/:uid/:documentId/actions/:action", http.handle((ctx) => {
+        const schema = schemaOf(ctx)?
+        const id = ctx.params.documentId
+        const action = ctx.params.action
+        if action == "publish" { docs.publish(schema, id)? }
+        else if action == "unpublish" { docs.unpublish(schema, id)? }
+        else if action == "discard" { docs.discardDraft(schema, id)? }
+        else { return nil, errors.notFound() }
+        return http.ok(entry(schema, id, "draft")?), nil
+    }))
+
+    r.post("/content-manager/:uid/actions/:action", http.handle((ctx) => {
+        const schema = schemaOf(ctx)?
+        const [body, be] = ctx.req.json()
+        if be != nil || typeof(body) != "map" || typeof(body.documentIds) != "list" {
+            return nil, errors.badRequest("o corpo tem de ser { \"documentIds\": [...] }")
+        }
+        if len(body.documentIds) > BULK_MAX { return nil, errors.badRequest(`no máximo ${BULK_MAX} documentos de cada vez`) }
+        const action = ctx.params.action
+        let done = []
+        let failed = []
+        for id in body.documentIds {
+            let res = nil
+            if action == "bulk-delete" { res = docs.delete(schema, id) }
+            else if action == "bulk-publish" { res = docs.publish(schema, id) }
+            else if action == "bulk-unpublish" { res = docs.unpublish(schema, id) }
+            else { return nil, errors.notFound() }
+            const [_v, e] = res
+            if e == nil {
+                done.push(id)
+            } else {
+                const [_s, answer] = errors.toHttp(e)
+                failed.push({ documentId: id, error: answer.error })
+            }
+        }
+        return http.ok({ done: done, failed: failed }), nil
+    }))
+
+    // ---------------------------------------------------------- dashboard
+
+    r.get("/dashboard", http.handle((ctx) => {
+        let types = []
+        let totals = { documents: 0, drafts: 0, published: 0 }
+        for schema in schemas.list() {
+            const c = docs.counts(schema)?
+            types.push({ uid: schema.uid, displayName: schema.displayName, kind: schema.kind, draftAndPublish: schema.draftAndPublish, counts: c })
+            const d = c.documents
+            totals.documents = totals.documents + d
+            const dr = c.drafts
+            totals.drafts = totals.drafts + dr
+            const pu = c.published
+            totals.published = totals.published + pu
+        }
+        return http.ok({ totals: totals, contentTypes: types }), nil
+    }))
+
+    app.use("/admin", r)
+}

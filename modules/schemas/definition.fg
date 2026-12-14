@@ -1,0 +1,326 @@
+// Definições de modelos: validação e compilação.
+//
+// Uma definição (JSON) tem a forma:
+//   { kind: "collectionType" | "singleType", singularName, pluralName, displayName,
+//     description?, draftAndPublish = true,
+//     attributes: [ { name, type, required?, unique?, private?, default?, ... } ] }
+// Os atributos são uma LISTA: os mapas do Fogu não guardam a ordem de inserção,
+// e a ordem dos campos faz parte do modelo.
+//
+// Compilar dá o esquema usado pelo resto do CMS: uid, tabela, colunas,
+// constraints, relações. Um esquema compilado é uma árvore sem ciclos: num
+// servidor Fogu um ciclo de dados criado por pedido nunca é libertado.
+import crypto from "fogu:crypto"
+import regex from "fogu:regex"
+import * as ident from "../../core/ident.fg"
+
+export const KINDS = ["collectionType", "singleType"]
+
+// tipo de atributo → tipo PostgreSQL (nil: sem coluna própria)
+export const TYPES = {
+    string: "text",
+    text: "text",
+    richtext: "text",
+    email: "text",
+    password: "text",
+    uid: "text",
+    enumeration: "text",
+    integer: "integer",
+    biginteger: "bigint",
+    float: "double precision",
+    decimal: "numeric",
+    boolean: "boolean",
+    date: "date",
+    datetime: "timestamptz",
+    time: "time",
+    json: "jsonb",
+    relation: nil,
+}
+
+// fases seguintes da especificação
+const LATER = { media: "fase 4", component: "fase 5", dynamiczone: "fase 5" }
+
+export const RELATIONS = ["oneToOne", "manyToOne", "oneToMany", "manyToMany"]
+const ON_DELETE = ["setNull", "restrict"]
+
+const UNIQUE_OK = ["string", "text", "email", "uid", "integer", "biginteger", "float", "decimal", "date", "datetime", "time"]
+const LENGTH_OK = ["string", "text", "richtext", "email", "password", "uid"]
+const NUMBER_OK = ["integer", "biginteger", "float", "decimal"]
+
+// nomes que o CMS usa nas respostas, nas colunas ou nos parâmetros
+const RESERVED_ATTRIBUTES = [
+    "id", "documentId", "createdAt", "updatedAt", "publishedAt", "createdBy", "updatedBy",
+    "locale", "localizations", "status", "meta", "data", "error", "filters", "sort",
+    "fields", "populate", "pagination",
+]
+const RESERVED_MODELS = ["admin", "api", "upload", "uploads", "auth", "users", "health", "content-types", "content-manager"]
+
+const ENUM_VALUE = regex.compile("^[A-Za-z][A-Za-z0-9_-]{0,63}$")?
+
+const OPTIONS = ["name", "type", "required", "unique", "private", "default", "description",
+    "minLength", "maxLength", "min", "max", "enum", "targetField",
+    "relation", "target", "mappedBy", "inversedBy", "onDelete"]
+const DEFINITION_KEYS = ["kind", "singularName", "pluralName", "displayName", "description", "draftAndPublish", "attributes"]
+
+export fn uidOf(singularName) { return `api::${singularName}.${singularName}` }
+
+export fn tableOf(singularName) { return "ct_" + ident.snake(singularName) }
+
+// nome curto e estável para constraints e tabelas auxiliares (máx. 63 bytes)
+fn shortName(prefix, parts) {
+    return prefix + "_" + crypto.hash("sha256", parts.join("|")).slice(0, 20)
+}
+
+fn isNumber(v) { return typeof(v) == "int" || typeof(v) == "float" }
+
+fn isNonNegInt(v) { return typeof(v) == "int" && v >= 0 }
+
+// Valida a definição. `known`: mapa uid → definição dos outros modelos
+// (para verificar alvos e inversos). Devolve a lista de erros { path, message }.
+export fn validate(def, known) {
+    let errors = []
+    let add = (path, message) => { errors.push({ path: path, message: message }) }
+    if typeof(def) != "map" {
+        add("", "a definição tem de ser um objecto")
+        return errors
+    }
+    for k in def.keys() {
+        if !DEFINITION_KEYS.contains(k) { add(k, "propriedade desconhecida") }
+    }
+    if !KINDS.contains(def.kind) { add("kind", "tem de ser collectionType ou singleType") }
+    if !ident.validModel(def.singularName) { add("singularName", "kebab-case minúsculo, começa por letra, até 40 caracteres") }
+    if !ident.validModel(def.pluralName) { add("pluralName", "kebab-case minúsculo, começa por letra, até 40 caracteres") }
+    if def.singularName == def.pluralName && def.singularName != nil { add("pluralName", "tem de ser diferente de singularName") }
+    if RESERVED_MODELS.contains(def.singularName) { add("singularName", "nome reservado") }
+    if RESERVED_MODELS.contains(def.pluralName) { add("pluralName", "nome reservado") }
+    if typeof(def.displayName) != "str" || def.displayName.trim() == "" || len(def.displayName) > 80 {
+        add("displayName", "texto de 1 a 80 caracteres")
+    }
+    if def.description != nil && typeof(def.description) != "str" { add("description", "tem de ser texto") }
+    if def.draftAndPublish != nil && typeof(def.draftAndPublish) != "bool" { add("draftAndPublish", "tem de ser true ou false") }
+
+    const uid = if ident.validModel(def.singularName) { uidOf(def.singularName) } else { nil }
+    // nomes únicos entre modelos
+    for otherUid, other in known {
+        if otherUid == uid { continue }
+        if other.singularName == def.singularName || other.pluralName == def.singularName {
+            add("singularName", `já usado por ${otherUid}`)
+        }
+        if other.pluralName == def.pluralName || other.singularName == def.pluralName {
+            add("pluralName", `já usado por ${otherUid}`)
+        }
+    }
+
+    if typeof(def.attributes) != "list" {
+        add("attributes", "tem de ser uma lista")
+        return errors
+    }
+    if len(def.attributes) > 200 { add("attributes", "no máximo 200 atributos") }
+    let seen = {}
+    for i, a in def.attributes {
+        const p = `attributes[${i}]`
+        if typeof(a) != "map" {
+            add(p, "tem de ser um objecto")
+            continue
+        }
+        for k in a.keys() {
+            if !OPTIONS.contains(k) { add(`${p}.${k}`, "opção desconhecida") }
+        }
+        if !ident.validAttribute(a.name) {
+            add(`${p}.name`, "camelCase, começa por minúscula, até 40 caracteres")
+        } else if RESERVED_ATTRIBUTES.contains(a.name) {
+            add(`${p}.name`, "nome reservado")
+        } else if seen.has(a.name) {
+            add(`${p}.name`, "nome repetido")
+        } else {
+            seen[a.name] = a
+        }
+        if LATER.has(a.type) {
+            add(`${p}.type`, `o tipo ${a.type} ainda não está disponível (${LATER[a.type]})`)
+            continue
+        }
+        if !TYPES.has(a.type) {
+            add(`${p}.type`, "tipo desconhecido")
+            continue
+        }
+        for flag in ["required", "unique", "private"] {
+            if a[flag] != nil && typeof(a[flag]) != "bool" { add(`${p}.${flag}`, "tem de ser true ou false") }
+        }
+        if a.description != nil && typeof(a.description) != "str" { add(`${p}.description`, "tem de ser texto") }
+        if a.unique == true && !UNIQUE_OK.contains(a.type) { add(`${p}.unique`, `não se aplica ao tipo ${a.type}`) }
+        for opt in ["minLength", "maxLength"] {
+            if a[opt] == nil { continue }
+            if !LENGTH_OK.contains(a.type) { add(`${p}.${opt}`, `não se aplica ao tipo ${a.type}`) }
+            else if !isNonNegInt(a[opt]) { add(`${p}.${opt}`, "inteiro maior ou igual a 0") }
+        }
+        if isNonNegInt(a.minLength) && isNonNegInt(a.maxLength) && a.minLength > a.maxLength {
+            add(`${p}.minLength`, "maior do que maxLength")
+        }
+        for opt in ["min", "max"] {
+            if a[opt] == nil { continue }
+            if !NUMBER_OK.contains(a.type) { add(`${p}.${opt}`, `não se aplica ao tipo ${a.type}`) }
+            else if !isNumber(a[opt]) { add(`${p}.${opt}`, "tem de ser um número") }
+        }
+        if isNumber(a.min) && isNumber(a.max) && a.min > a.max { add(`${p}.min`, "maior do que max") }
+        if a.type == "enumeration" {
+            if typeof(a.enum) != "list" || len(a.enum) == 0 {
+                add(`${p}.enum`, "lista de valores obrigatória")
+            } else {
+                let values = {}
+                for v in a.enum {
+                    if typeof(v) != "str" || !ENUM_VALUE.test(v) { add(`${p}.enum`, `valor inválido: ${v}`) }
+                    else if values.has(v) { add(`${p}.enum`, `valor repetido: ${v}`) }
+                    else { values[v] = true }
+                }
+            }
+        } else if a.enum != nil {
+            add(`${p}.enum`, "só para o tipo enumeration")
+        }
+        if a.type == "password" && a.default != nil { add(`${p}.default`, "uma password não tem valor por omissão") }
+        if a.type != "uid" && a.targetField != nil { add(`${p}.targetField`, "só para o tipo uid") }
+        if a.type == "relation" {
+            validateRelation(a, p, def, uid, known, add)
+        } else {
+            for opt in ["relation", "target", "mappedBy", "inversedBy", "onDelete"] {
+                if a[opt] != nil { add(`${p}.${opt}`, "só para o tipo relation") }
+            }
+        }
+    }
+    // targetField e default dependem dos outros atributos
+    for i, a in def.attributes {
+        if typeof(a) != "map" { continue }
+        if a.type == "uid" && a.targetField != nil {
+            const t = seen[a.targetField]
+            if t == nil || !["string", "text"].contains(t.type) {
+                add(`attributes[${i}].targetField`, "tem de ser um atributo string ou text deste modelo")
+            }
+        }
+    }
+    return errors
+}
+
+fn validateRelation(a, p, def, uid, known, add) {
+    if !RELATIONS.contains(a.relation) {
+        add(`${p}.relation`, "oneToOne, manyToOne, oneToMany ou manyToMany")
+        return
+    }
+    if typeof(a.target) != "str" {
+        add(`${p}.target`, "uid do modelo relacionado obrigatório")
+        return
+    }
+    let target = nil
+    if a.target == uid {
+        target = def
+    } else {
+        target = known[a.target]
+    }
+    if target == nil {
+        add(`${p}.target`, `modelo desconhecido: ${a.target}`)
+        return
+    }
+    if a.onDelete != nil && !ON_DELETE.contains(a.onDelete) { add(`${p}.onDelete`, "setNull ou restrict") }
+    if a.required == true && a.relation != "manyToOne" && a.relation != "oneToOne" {
+        add(`${p}.required`, "só para relações manyToOne e oneToOne")
+    }
+    if a.mappedBy != nil {
+        // lado inverso: lê a relação guardada no outro modelo
+        if a.inversedBy != nil { add(`${p}.mappedBy`, "mappedBy e inversedBy não podem estar juntos") }
+        if a.onDelete != nil { add(`${p}.onDelete`, "só no lado que guarda a relação") }
+        if a.required == true { add(`${p}.required`, "não se aplica ao lado inverso") }
+        let owner = nil
+        if typeof(target.attributes) == "list" {
+            owner = target.attributes.find((x) => typeof(x) == "map" && x.name == a.mappedBy)
+        }
+        const pairs = { oneToMany: "manyToOne", oneToOne: "oneToOne", manyToMany: "manyToMany", manyToOne: nil }
+        const want = pairs[a.relation]
+        if want == nil {
+            add(`${p}.mappedBy`, "uma relação manyToOne guarda-se sempre deste lado")
+        } else if owner == nil || owner.type != "relation" || owner.relation != want || owner.target != uid || owner.mappedBy != nil {
+            add(`${p}.mappedBy`, `tem de ser uma relação ${want} de ${a.target} para este modelo`)
+        }
+    }
+}
+
+// Esquema compilado de uma definição já validada.
+export fn compile(def) {
+    const uid = uidOf(def.singularName)
+    const table = tableOf(def.singularName)
+    let attrs = []
+    let constraints = {}
+    for a in def.attributes {
+        let c = {
+            name: a.name,
+            type: a.type,
+            required: a.required == true,
+            unique: a.unique == true || a.type == "uid",
+            private: a.private == true || a.type == "password",
+            default: a.default,
+            minLength: a.minLength,
+            maxLength: a.maxLength,
+            min: a.min,
+            max: a.max,
+            enum: a.enum,
+            targetField: a.targetField,
+            column: nil,
+            sqlType: TYPES[a.type],
+            relation: nil,
+        }
+        if a.type == "relation" {
+            const toOne = a.relation == "manyToOne" || a.relation == "oneToOne"
+            const inverse = a.mappedBy != nil
+            let rel = {
+                kind: a.relation,
+                target: a.target,
+                toOne: toOne,
+                inverse: inverse,
+                mappedBy: a.mappedBy,
+                onDelete: a.onDelete ?? "setNull",
+                // guardada numa coluna desta tabela (xToOne do lado dono)
+                column: nil,
+                // guardada numa tabela de ligação (xToMany do lado dono)
+                joinTable: nil,
+            }
+            if !inverse && toOne {
+                rel.column = ident.snake(a.name) + "_document_id"
+                c.column = rel.column
+            } else if !inverse {
+                rel.joinTable = shortName("rel", [table, a.name])
+            }
+            c.relation = rel
+            c.unique = false
+        } else {
+            c.column = ident.snake(a.name)
+        }
+        if c.unique {
+            const d = shortName("uqd", [table, c.column])
+            const p = shortName("uqp", [table, c.column])
+            constraints[d] = a.name
+            constraints[p] = a.name
+            c.uniqueIndexes = [d, p]
+        }
+        if c.relation != nil && c.relation.kind == "oneToOne" && c.relation.column != nil {
+            const d = shortName("uqd", [table, c.column])
+            const p = shortName("uqp", [table, c.column])
+            constraints[d] = a.name
+            constraints[p] = a.name
+            c.uniqueIndexes = [d, p]
+        }
+        attrs.push(c)
+    }
+    let byName = {}
+    for c in attrs { byName[c.name] = c }
+    return {
+        uid: uid,
+        kind: def.kind,
+        singularName: def.singularName,
+        pluralName: def.pluralName,
+        displayName: def.displayName,
+        description: def.description,
+        draftAndPublish: def.draftAndPublish != false,
+        table: table,
+        attributes: attrs,
+        byName: byName,
+        // nome da constraint → atributo, para traduzir violações de unicidade
+        constraints: constraints,
+    }
+}

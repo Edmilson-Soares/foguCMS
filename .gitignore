@@ -1,0 +1,14 @@
+.env
+dist/
+fogu_modules/
+public/uploads/
+*.log
+
+# auditoria do Fogu: fica fora deste repositório (fogu/auditoria-fogucms)
+auditoria/
+
+# painel administrativo
+admin/node_modules/
+admin/dist/
+admin/.env.local
+admin/*.tsbuildinfo

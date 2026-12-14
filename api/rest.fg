@@ -1,0 +1,136 @@
+// API REST de conteúdos, gerada a partir dos modelos:
+//
+//   collection type (pluralName)          single type (singularName)
+//   GET    /api/articles                  GET    /api/homepage
+//   GET    /api/articles/:documentId      PUT    /api/homepage
+//   POST   /api/articles                  DELETE /api/homepage
+//   PUT    /api/articles/:documentId
+//   DELETE /api/articles/:documentId
+//
+// Lê a versão publicada; ?status=draft e as escritas exigem o token de
+// administração (até ao RBAC da fase 3). ?status=published numa escrita publica.
+import web from "fogu:web"
+import * as errors from "../core/errors.fg"
+import * as http from "./http.fg"
+
+fn statusOf(p) {
+    const s = p.status ?? "published"
+    if s != "published" && s != "draft" { return nil, errors.badRequest("status: published ou draft") }
+    return s, nil
+}
+
+export fn mount(app, cfg, schemas, docs) {
+    let router = web.router()
+
+    let resolve = fn(ctx, kind) {
+        const schema = schemas.byRoute(ctx.params.name)
+        if schema == nil || (kind != nil && schema.kind != kind) { return nil, errors.notFound() }
+        return schema, nil
+    }
+
+    let readCtx = fn(ctx, p) {
+        const status = statusOf(p)?
+        if status == "draft" && !http.hasToken(ctx, cfg.adminToken) { return nil, errors.unauthorized("ver rascunhos exige autenticação") }
+        return { admin: false, status: status }, nil
+    }
+
+    let writeGuard = fn(ctx) {
+        if !http.hasToken(ctx, cfg.adminToken) { return errors.unauthorized() }
+        return nil
+    }
+
+    let reply = fn(schema, documentId, p, status) {
+        const entry = docs.findOne(schema, documentId, { populate: p.populate, fields: p.fields }, { admin: false, status: status })?
+        return http.ok(entry), nil
+    }
+
+    router.get("/:name", http.handle((ctx) => {
+        const schema = resolve(ctx, nil)?
+        const p = http.params(ctx)?
+        const rc = readCtx(ctx, p)?
+        if schema.kind == "singleType" {
+            const id = docs.singleDocument(schema)?
+            const entry = if id == nil { nil } else { docs.findOne(schema, id, p, rc)? }
+            if entry == nil { return nil, errors.notFound() }
+            return http.ok(entry), nil
+        }
+        const r = docs.find(schema, p, rc)?
+        return http.ok(r.data, r.meta), nil
+    }))
+
+    router.get("/:name/:documentId", http.handle((ctx) => {
+        const schema = resolve(ctx, "collectionType")?
+        const p = http.params(ctx)?
+        const rc = readCtx(ctx, p)?
+        const entry = docs.findOne(schema, ctx.params.documentId, p, rc)?
+        if entry == nil { return nil, errors.notFound() }
+        return http.ok(entry), nil
+    }))
+
+    router.post("/:name", http.handle((ctx) => {
+        const bad = writeGuard(ctx)
+        if bad != nil { return nil, bad }
+        const schema = resolve(ctx, "collectionType")?
+        const p = http.params(ctx)?
+        statusOf(p)?
+        const data = http.data(ctx)?
+        const publish = p.status == "published"
+        const id = docs.create(schema, data, { publish: publish })?
+        const view = if publish || !schema.draftAndPublish { "published" } else { "draft" }
+        const entry = docs.findOne(schema, id, { populate: p.populate, fields: p.fields }, { admin: false, status: view })?
+        return http.ok(entry, nil, 201), nil
+    }))
+
+    let update = fn(ctx, schema, documentId) {
+        const p = http.params(ctx)?
+        statusOf(p)?
+        const data = http.data(ctx)?
+        const publish = p.status == "published"
+        docs.update(schema, documentId, data, { publish: publish })?
+        const view = if publish || !schema.draftAndPublish { "published" } else { "draft" }
+        return reply(schema, documentId, p, view)
+    }
+
+    router.put("/:name/:documentId", http.handle((ctx) => {
+        const bad = writeGuard(ctx)
+        if bad != nil { return nil, bad }
+        const schema = resolve(ctx, "collectionType")?
+        return update(ctx, schema, ctx.params.documentId)
+    }))
+
+    // single type: cria ou altera o único documento
+    router.put("/:name", http.handle((ctx) => {
+        const bad = writeGuard(ctx)
+        if bad != nil { return nil, bad }
+        const schema = resolve(ctx, "singleType")?
+        const p = http.params(ctx)?
+        statusOf(p)?
+        const data = http.data(ctx)?
+        const publish = p.status == "published"
+        const id = docs.create(schema, data, { publish: publish })?
+        const view = if publish || !schema.draftAndPublish { "published" } else { "draft" }
+        return reply(schema, id, p, view)
+    }))
+
+    router.delete("/:name/:documentId", http.handle((ctx) => {
+        const bad = writeGuard(ctx)
+        if bad != nil { return nil, bad }
+        const schema = resolve(ctx, "collectionType")?
+        docs.delete(schema, ctx.params.documentId)?
+        // nil: 204 sem corpo
+        return nil, nil
+    }))
+
+    router.delete("/:name", http.handle((ctx) => {
+        const bad = writeGuard(ctx)
+        if bad != nil { return nil, bad }
+        const schema = resolve(ctx, "singleType")?
+        const id = docs.singleDocument(schema)?
+        if id == nil { return nil, errors.notFound() }
+        docs.delete(schema, id)?
+        // nil: 204 sem corpo
+        return nil, nil
+    }))
+
+    app.use("/api", router)
+}

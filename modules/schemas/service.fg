@@ -1,0 +1,182 @@
+// Modelos: guardar, carregar, planear e aplicar alterações.
+//
+// A base de dados é a fonte de verdade. Cada alteração corre numa transacção
+// com um lock (um modelo muda de cada vez, também entre vários servidores),
+// recalcula o plano a partir do que está guardado e regista o histórico.
+import * as dbx from "../../core/db.fg"
+import * as errors from "../../core/errors.fg"
+import * as definition from "./definition.fg"
+import * as ddl from "./ddl.fg"
+
+const LOCK = 7164102
+
+fn buildRegistry(defs) {
+    let types = {}
+    let routes = {}
+    for uid, def in defs {
+        const s = definition.compile(def)
+        types[uid] = s
+        if s.kind == "collectionType" {
+            routes[s.pluralName] = uid
+        } else {
+            routes[s.singularName] = uid
+        }
+    }
+    return { defs: defs, types: types, routes: routes }
+}
+
+fn others(defs, uid) {
+    let out = {}
+    for k, v in defs {
+        if k != uid { out[k] = v }
+    }
+    return out
+}
+
+// os outros modelos continuam válidos com esta lista de definições?
+fn brokenBy(defs, changedUid) {
+    let problems = []
+    for uid, def in defs {
+        if uid == changedUid { continue }
+        const errs = definition.validate(def, defs)
+        for e in errs {
+            problems.push({ path: `${uid}.${e.path}`, message: e.message })
+        }
+    }
+    return problems
+}
+
+fn loadDefs(db) {
+    const rows = db.query("SELECT uid, definition FROM fogucms_content_types")?
+    let defs = {}
+    for r in rows { defs[r.uid] = r.definition }
+    return defs, nil
+}
+
+// Plano de uma definição contra as definições `defs`. Não altera nada.
+fn planFor(defs, def, expectedUid) {
+    const errs = definition.validate(def, others(defs, nil))
+    if len(errs) > 0 { return nil, errors.validation("a definição do modelo é inválida", errs) }
+    const uid = definition.uidOf(def.singularName)
+    if expectedUid != nil && uid != expectedUid {
+        return nil, errors.validation("o singularName de um modelo não pode mudar", [{ path: "singularName", message: `tem de continuar ${expectedUid}` }])
+    }
+    let next = defs.clone()
+    next[uid] = def
+    const broken = brokenBy(next, uid)
+    if len(broken) > 0 { return nil, errors.validation("a alteração deixa outros modelos inválidos", broken) }
+    const schema = definition.compile(def)
+    if !defs.has(uid) {
+        return { uid: uid, operation: "create", statements: ddl.create(schema), destructive: [], checks: [] }, nil
+    }
+    const d = ddl.diff(definition.compile(defs[uid]), schema)
+    return { uid: uid, operation: "update", statements: d.statements, destructive: d.destructive, checks: d.checks }, nil
+}
+
+export fn create(db) {
+    let registry = buildRegistry({})
+
+    let reload = fn() {
+        const defs = loadDefs(db)?
+        registry = buildRegistry(defs)
+        return nil, nil
+    }
+
+    // Aplica uma definição (criar ou alterar). `expectedUid`: nil para criar.
+    let save = fn(def, expectedUid, force) {
+        if typeof(def) != "map" {
+            return nil, errors.validation("a definição do modelo é inválida", [{ path: "", message: "a definição tem de ser um objecto" }])
+        }
+        const result = dbx.tx(db, fn() {
+            db.one("SELECT pg_advisory_xact_lock($1)::text AS v", [LOCK])?
+            const defs = loadDefs(db)?
+            if expectedUid == nil && typeof(def.singularName) == "str" && defs.has(definition.uidOf(def.singularName)) {
+                return nil, errors.conflict(`o modelo ${definition.uidOf(def.singularName)} já existe`)
+            }
+            if expectedUid != nil && !defs.has(expectedUid) { return nil, errors.notFound(`o modelo ${expectedUid} não existe`) }
+            const plan = planFor(defs, def, expectedUid)?
+            if len(plan.destructive) > 0 && !force {
+                return nil, errors.fail(400, "DestructiveChangeError", "a alteração apaga dados: repita com force", { destructive: plan.destructive, statements: plan.statements })
+            }
+            for c in plan.checks {
+                const r = db.one(c.sql)?
+                if r.ok != true { return nil, errors.validation(c.message, [{ path: "kind", message: c.message }]) }
+            }
+            for s in plan.statements {
+                const [_r, e] = db.exec(s)
+                if e != nil {
+                    return nil, errors.fail(400, "MigrationError", "a alteração não pôde ser aplicada; nada mudou", { statement: s, reason: e.message })
+                }
+            }
+            let version = 1
+            if plan.operation == "create" {
+                db.run("INSERT INTO fogucms_content_types (uid, definition, version) VALUES ($1, $2, 1)", [plan.uid, def])?
+            } else {
+                const r = db.one("UPDATE fogucms_content_types SET definition = $2, version = version + 1, updated_at = now() WHERE uid = $1 RETURNING version", [plan.uid, def])?
+                version = r.version
+            }
+            db.run("INSERT INTO fogucms_content_type_history (uid, version, operation, definition, statements, destructive) VALUES ($1, $2, $3, $4, $5, $6)",
+                [plan.uid, version, plan.operation, def, plan.statements, len(plan.destructive) > 0])?
+            return { uid: plan.uid, version: version, operation: plan.operation, statements: plan.statements, destructive: plan.destructive }, nil
+        })?
+        reload()?
+        return result, nil
+    }
+
+    let remove = fn(uid, force) {
+        const result = dbx.tx(db, fn() {
+            db.one("SELECT pg_advisory_xact_lock($1)::text AS v", [LOCK])?
+            const defs = loadDefs(db)?
+            if !defs.has(uid) { return nil, errors.notFound(`o modelo ${uid} não existe`) }
+            for other, def in defs {
+                if other == uid { continue }
+                for a in def.attributes {
+                    if a.type == "relation" && a.target == uid {
+                        return nil, errors.conflict(`${other}.${a.name} aponta para este modelo: remova essa relação primeiro`)
+                    }
+                }
+            }
+            const schema = definition.compile(defs[uid])
+            const statements = ddl.drop(schema)
+            if !force {
+                return nil, errors.fail(400, "DestructiveChangeError", "apagar o modelo apaga todos os seus documentos: repita com force", { statements: statements })
+            }
+            for s in statements { db.exec(s)? }
+            db.run("DELETE FROM fogucms_documents WHERE uid = $1", [uid])?
+            const r = db.one("DELETE FROM fogucms_content_types WHERE uid = $1 RETURNING version", [uid])?
+            db.run("INSERT INTO fogucms_content_type_history (uid, version, operation, definition, statements, destructive) VALUES ($1, $2, 'delete', NULL, $3, true)",
+                [uid, r.version + 1, statements])?
+            return { uid: uid, operation: "delete", statements: statements }, nil
+        })?
+        reload()?
+        return result, nil
+    }
+
+    return {
+        reload: reload,
+        // esquemas compilados
+        get: fn(uid) { return registry.types[uid] },
+        list: fn() { return registry.types.values() },
+        definitions: fn() {
+            let out = []
+            for uid, def in registry.defs {
+                out.push({ uid: uid, definition: def })
+            }
+            return out
+        },
+        definition: fn(uid) { return registry.defs[uid] },
+        // nome na rota /api/:name → esquema
+        byRoute: fn(name) {
+            const uid = registry.routes[name]
+            if uid == nil { return nil }
+            return registry.types[uid]
+        },
+        plan: fn(def, expectedUid) { return planFor(registry.defs, def, expectedUid) },
+        create: fn(def) { return save(def, nil, false) },
+        update: fn(uid, def, force) { return save(def, uid, force) },
+        remove: remove,
+        history: fn(uid) {
+            return db.query("SELECT version, operation, definition, statements, destructive, created_at FROM fogucms_content_type_history WHERE uid = $1 ORDER BY id", [uid])
+        },
+    }
+}

@@ -1,0 +1,20 @@
+// Barramento de eventos interno: entry.create, entry.update, entry.delete,
+// entry.publish, entry.unpublish, content-type.update…
+// Os eventos são emitidos depois do commit. Um ouvinte que falha não afecta a
+// operação: os webhooks (fase 5) recebem-nos e entregam-nos numa fila própria.
+import events from "fogu:events"
+import log from "fogu:log"
+
+export fn create() {
+    let bus = events.EventEmitter()
+    return {
+        on: fn(name, handler) { bus.on(name, handler) },
+        emit: fn(name, payload) {
+            // cada ouvinte corre na sua tarefa: um erro dele não chega a quem emitiu
+            fg fn() {
+                bus.emit(name, payload)
+            }()
+            log.debug("evento", { name: name })
+        },
+    }
+}

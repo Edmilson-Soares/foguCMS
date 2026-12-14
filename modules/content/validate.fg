@@ -1,0 +1,222 @@
+// Validação dos dados de uma entrada contra o esquema do modelo.
+//
+// Os campos obrigatórios só se exigem ao publicar (como no Strapi): um rascunho
+// pode estar incompleto. Num modelo sem draftAndPublish, criar é publicar.
+import regex from "fogu:regex"
+import time from "fogu:time"
+import { isUuid } from "./query.fg"
+
+const EMAIL = regex.compile("^[^@\\s]{1,64}@[^@\\s]{1,255}\\.[^@\\s]{1,63}$")?
+const UID = regex.compile("^[A-Za-z0-9._~-]*$")?
+const DATE = regex.compile("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")?
+const TIME = regex.compile("^[0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]{1,3})?)?$")?
+const INTEGER = regex.compile("^-?[0-9]{1,18}$")?
+const DECIMAL = regex.compile("^-?[0-9]{1,30}(\\.[0-9]{1,30})?$")?
+const NOT_SLUG = regex.compile("[^a-z0-9]+")?
+
+// campos de sistema que um cliente pode reenviar: são ignorados
+const READ_ONLY = ["id", "documentId", "createdAt", "updatedAt", "publishedAt", "status", "locale"]
+
+const INT32_MIN = -2147483648
+const INT32_MAX = 2147483647
+
+// O Fogu não normaliza Unicode: tiram-se os acentos mais comuns à mão.
+const ACCENTS = {
+    "á": "a", "à": "a", "â": "a", "ã": "a", "ä": "a", "å": "a",
+    "é": "e", "è": "e", "ê": "e", "ë": "e",
+    "í": "i", "ì": "i", "î": "i", "ï": "i",
+    "ó": "o", "ò": "o", "ô": "o", "õ": "o", "ö": "o",
+    "ú": "u", "ù": "u", "û": "u", "ü": "u",
+    "ç": "c", "ñ": "n", "ý": "y", "ÿ": "y", "œ": "oe", "æ": "ae", "ß": "ss",
+}
+
+export fn slugify(text) {
+    let out = ""
+    for ch in text.lower().chars() {
+        out = out + (ACCENTS[ch] ?? ch)
+    }
+    let s = NOT_SLUG.replaceAll(out, "-")
+    while s.starts_with("-") { s = s.slice(1) }
+    while s.ends_with("-") { s = s.slice(0, len(s) - 1) }
+    return s
+}
+
+fn isNumber(v) { return typeof(v) == "int" || typeof(v) == "float" }
+
+// um valor escalar; devolve (valor para o SQL, mensagem de erro)
+fn scalar(a, v) {
+    if v == nil { return nil, nil }
+    const t = a.type
+    if ["string", "text", "richtext", "email", "password", "uid", "enumeration"].contains(t) {
+        if typeof(v) != "str" { return nil, "tem de ser texto" }
+        const n = len(v)
+        if a.minLength != nil && n < a.minLength { return nil, `no mínimo ${a.minLength} caracteres` }
+        if a.maxLength != nil && n > a.maxLength { return nil, `no máximo ${a.maxLength} caracteres` }
+        if t == "email" && !EMAIL.test(v) { return nil, "endereço de email inválido" }
+        if t == "uid" && !UID.test(v) { return nil, "só letras, números e . _ ~ -" }
+        if t == "enumeration" && !a.enum.contains(v) { return nil, `um de: ${a.enum.join(", ")}` }
+        return v, nil
+    }
+    if t == "integer" || t == "biginteger" {
+        let n = v
+        if typeof(v) == "str" && INTEGER.test(v) { n = int(v)? }
+        if typeof(n) != "int" { return nil, "tem de ser um número inteiro" }
+        if t == "integer" && (n < INT32_MIN || n > INT32_MAX) { return nil, "fora do intervalo de um inteiro de 32 bits" }
+        if a.min != nil && n < a.min { return nil, `no mínimo ${a.min}` }
+        if a.max != nil && n > a.max { return nil, `no máximo ${a.max}` }
+        return n, nil
+    }
+    if t == "float" {
+        if !isNumber(v) { return nil, "tem de ser um número" }
+        const f = float(v)
+        if a.min != nil && f < a.min { return nil, `no mínimo ${a.min}` }
+        if a.max != nil && f > a.max { return nil, `no máximo ${a.max}` }
+        return f, nil
+    }
+    if t == "decimal" {
+        let s = nil
+        if isNumber(v) { s = str(v) } else if typeof(v) == "str" && DECIMAL.test(v) { s = v }
+        if s == nil { return nil, "tem de ser um número" }
+        const f = float(s)
+        if a.min != nil && f < a.min { return nil, `no mínimo ${a.min}` }
+        if a.max != nil && f > a.max { return nil, `no máximo ${a.max}` }
+        return s, nil
+    }
+    if t == "boolean" {
+        if typeof(v) != "bool" { return nil, "tem de ser true ou false" }
+        return v, nil
+    }
+    if t == "date" {
+        if typeof(v) != "str" || !DATE.test(v) { return nil, "data no formato AAAA-MM-DD" }
+        const [_d, e] = time.parse(v)
+        if e != nil { return nil, "data inválida" }
+        return v, nil
+    }
+    if t == "datetime" {
+        if typeof(v) != "str" { return nil, "data e hora em ISO 8601" }
+        const [d, e] = time.parse(v)
+        if e != nil { return nil, "data e hora em ISO 8601" }
+        return d.toISOString(), nil
+    }
+    if t == "time" {
+        if typeof(v) != "str" || !TIME.test(v) { return nil, "hora no formato HH:MM[:SS[.mmm]]" }
+        return v, nil
+    }
+    if t == "json" {
+        return v, nil
+    }
+    return nil, "tipo não suportado"
+}
+
+fn documentIdOf(v) {
+    if typeof(v) == "str" { return v }
+    if typeof(v) == "map" && typeof(v.documentId) == "str" { return v.documentId }
+    return nil
+}
+
+fn idList(v) {
+    let out = []
+    if v == nil { return out, nil }
+    const items = if typeof(v) == "list" { v } else { [v] }
+    for item in items {
+        const id = documentIdOf(item)
+        if id == nil || !isUuid(id) { return nil, "documentId inválido" }
+        if !out.contains(id) { out.push(id) }
+    }
+    return out, nil
+}
+
+// relação → { set } (para xToOne: set com 0 ou 1) ou { connect, disconnect }.
+// Devolve (operação, mensagem de erro).
+fn relationValue(a, v) {
+    if a.relation.inverse { return nil, "lado inverso da relação: altere-a no outro modelo" }
+    const isOps = typeof(v) == "map" && (v.has("set") || v.has("connect") || v.has("disconnect"))
+    if a.relation.toOne {
+        if v == nil { return { set: [] }, nil }
+        if isOps {
+            const src = v.set ?? v.connect
+            if src == nil { return { set: [] }, nil }
+            const [ids, msg] = idList(src)
+            if msg != nil { return nil, msg }
+            if len(ids) > 1 { return nil, "uma relação para um só documento" }
+            return { set: ids }, nil
+        }
+        const id = documentIdOf(v)
+        if id == nil || !isUuid(id) { return nil, "documentId inválido" }
+        return { set: [id] }, nil
+    }
+    if typeof(v) == "list" || v == nil {
+        const [ids, msg] = idList(v)
+        if msg != nil { return nil, msg }
+        return { set: ids }, nil
+    }
+    if isOps {
+        if v.has("set") {
+            const [ids, msg] = idList(v.set)
+            if msg != nil { return nil, msg }
+            return { set: ids }, nil
+        }
+        const [add, m1] = idList(v.connect)
+        if m1 != nil { return nil, m1 }
+        const [del, m2] = idList(v.disconnect)
+        if m2 != nil { return nil, m2 }
+        return { connect: add, disconnect: del }, nil
+    }
+    return nil, "lista de documentId ou { connect, disconnect, set }"
+}
+
+// Valida `data` para criar ("create") ou alterar ("update").
+// Devolve { values: atributo → valor, relations: atributo → operação } e a lista de erros.
+export fn input(schema, data, mode) {
+    let errors = []
+    let values = {}
+    let relations = {}
+    if typeof(data) != "map" {
+        return nil, [{ path: [], message: "data tem de ser um objecto" }]
+    }
+    for key, v in data {
+        if READ_ONLY.contains(key) { continue }
+        const a = schema.byName[key]
+        if a == nil {
+            errors.push({ path: [key], message: "atributo desconhecido" })
+            continue
+        }
+        if a.type == "relation" {
+            const [r, msg] = relationValue(a, v)
+            if msg != nil { errors.push({ path: [key], message: msg }) } else { relations[key] = r }
+            continue
+        }
+        const [x, msg] = scalar(a, v)
+        if msg != nil { errors.push({ path: [key], message: msg }) } else { values[key] = x }
+    }
+    if mode == "create" {
+        for a in schema.attributes {
+            if a.type == "relation" || values.has(a.name) { continue }
+            if a.default != nil {
+                const [x, msg] = scalar(a, a.default)
+                if msg == nil { values[a.name] = x }
+            } else if a.type == "uid" && a.targetField != nil && typeof(values[a.targetField]) == "str" {
+                const slug = slugify(values[a.targetField])
+                if slug != "" { values[a.name] = slug }
+            }
+        }
+    }
+    return { values: values, relations: relations }, errors
+}
+
+// Campos obrigatórios em falta numa linha guardada (antes de publicar).
+export fn required(schema, row) {
+    let errors = []
+    for a in schema.attributes {
+        if !a.required { continue }
+        if a.relation != nil {
+            if a.relation.column != nil && row[a.relation.column] == nil {
+                errors.push({ path: [a.name], message: "obrigatório" })
+            }
+            continue
+        }
+        const v = row[a.column]
+        if v == nil || v == "" { errors.push({ path: [a.name], message: "obrigatório" }) }
+    }
+    return errors
+}

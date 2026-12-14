@@ -1,0 +1,37 @@
+// Identificadores SQL. Os nomes de tabelas e colunas vêm das definições dos
+// modelos, que o administrador escreve: não podem ser parâmetros SQL, e o
+// fogu:sql não tem função para os citar. Só passam nomes de uma lista estrita
+// de caracteres, validados aqui, e são sempre escritos entre aspas.
+import regex from "fogu:regex"
+
+const ATTRIBUTE = regex.compile("^[a-z][a-zA-Z0-9]{0,39}$")?
+const MODEL = regex.compile("^[a-z][a-z0-9-]{0,39}$")?
+const SQL_NAME = regex.compile("^[a-z_][a-z0-9_]{0,62}$")?
+const UPPER = regex.compile("([A-Z])")?
+
+// nome de atributo: camelCase, começa por minúscula, até 40 caracteres
+export fn validAttribute(name) {
+    return typeof(name) == "str" && ATTRIBUTE.test(name)
+}
+
+// singularName / pluralName: kebab-case minúsculo
+export fn validModel(name) {
+    return typeof(name) == "str" && MODEL.test(name)
+}
+
+// camelCase / kebab-case → snake_case
+export fn snake(name) {
+    return UPPER.replaceAll(name, "_$1").lower().replace("-", "_")
+}
+
+// identificador citado; um nome fora da regra é um erro do programa
+export fn q(name) {
+    if typeof(name) != "str" || !SQL_NAME.test(name) {
+        panic(`identificador SQL inválido: ${name}`)
+    }
+    return `"${name}"`
+}
+
+export fn isSqlName(name) {
+    return typeof(name) == "str" && SQL_NAME.test(name)
+}
