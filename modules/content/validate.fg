@@ -165,12 +165,31 @@ fn relationValue(a, v) {
     return nil, "lista de documentId ou { connect, disconnect, set }"
 }
 
+// campo media → lista de ids de ficheiros (0 ou 1 se não for multiple).
+// Aceita ids (número ou texto) ou objectos { id }. Devolve (ids, mensagem).
+fn mediaValue(a, v) {
+    if v == nil { return [], nil }
+    const items = if typeof(v) == "list" { v } else { [v] }
+    let out = []
+    for item in items {
+        let id = if typeof(item) == "map" { item.id } else { item }
+        if typeof(id) == "str" && INTEGER.test(id) { id = int(id)? }
+        if typeof(id) != "int" || id < 1 { return nil, "id de ficheiro inválido" }
+        if !out.contains(id) { out.push(id) }
+    }
+    if !a.media.multiple && len(out) > 1 { return nil, "este campo aceita um só ficheiro" }
+    if len(out) > 100 { return nil, "no máximo 100 ficheiros" }
+    return out, nil
+}
+
 // Valida `data` para criar ("create") ou alterar ("update").
-// Devolve { values: atributo → valor, relations: atributo → operação } e a lista de erros.
+// Devolve { values: atributo → valor, relations: atributo → operação,
+// media: atributo → [ids de ficheiros] } e a lista de erros.
 export fn input(schema, data, mode) {
     let errors = []
     let values = {}
     let relations = {}
+    let media = {}
     if typeof(data) != "map" {
         return nil, [{ path: [], message: "data tem de ser um objecto" }]
     }
@@ -186,12 +205,17 @@ export fn input(schema, data, mode) {
             if msg != nil { errors.push({ path: [key], message: msg }) } else { relations[key] = r }
             continue
         }
+        if a.type == "media" {
+            const [ids, msg] = mediaValue(a, v)
+            if msg != nil { errors.push({ path: [key], message: msg }) } else { media[key] = ids }
+            continue
+        }
         const [x, msg] = scalar(a, v)
         if msg != nil { errors.push({ path: [key], message: msg }) } else { values[key] = x }
     }
     if mode == "create" {
         for a in schema.attributes {
-            if a.type == "relation" { continue }
+            if a.type == "relation" || a.type == "media" { continue }
             // um uid vazio (null) também se gera a partir do campo de origem
             const emptyUid = a.type == "uid" && values.has(a.name) && values[a.name] == nil
             if values.has(a.name) && !emptyUid { continue }
@@ -204,7 +228,7 @@ export fn input(schema, data, mode) {
             }
         }
     }
-    return { values: values, relations: relations }, errors
+    return { values: values, relations: relations, media: media }, errors
 }
 
 // Campos obrigatórios em falta numa linha guardada (antes de publicar).
@@ -218,6 +242,8 @@ export fn required(schema, row) {
             }
             continue
         }
+        // campos media: verificados pelo serviço, que conta as ligações
+        if a.media != nil { continue }
         const v = row[a.column]
         if v == nil || v == "" { errors.push({ path: [a.name], message: "obrigatório" }) }
     }

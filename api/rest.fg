@@ -20,6 +20,7 @@ import web from "fogu:web"
 import * as errors from "../core/errors.fg"
 import * as http from "./http.fg"
 import * as account from "./users.fg"
+import * as upload from "./upload.fg"
 import { bearer } from "./auth.fg"
 
 const ADMIN_ACTION = { find: "read", findOne: "read", create: "create", update: "update", delete: "delete" }
@@ -41,7 +42,7 @@ fn pick(data, rule) {
     return out
 }
 
-export fn mount(app, cfg, schemas, docs, admins, endUsers) {
+export fn mount(app, cfg, schemas, docs, admins, endUsers, media) {
     let router = web.router()
     account.mount(router, admins, endUsers)
 
@@ -124,6 +125,9 @@ export fn mount(app, cfg, schemas, docs, admins, endUsers) {
     }
 
     let viewAfter = fn(schema, publish) { return if publish || !schema.draftAndPublish { "published" } else { "draft" } }
+
+    // Media Library: antes das rotas dos modelos ("upload" é um nome reservado)
+    upload.mountRest(router, caller, admins, endUsers, media)
 
     router.get("/:name", http.handle((ctx) => {
         const schema = resolve(ctx, nil)?

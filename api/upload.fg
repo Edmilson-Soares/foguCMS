@@ -1,0 +1,267 @@
+// Media Library (fase 4): rotas do painel e da API pública.
+//
+// Painel (permissões do papel no sujeito "plugin::upload": read, create, update, delete)
+//   GET    /admin/upload/files?page&pageSize&q&folder&type&sort
+//   GET    /admin/upload/files/:id                      (com folderPath e usage)
+//   POST   /admin/upload                                multipart: files, folder?, fileInfo?
+//   PUT    /admin/upload/files/:id                      { data: { name, alternativeText, caption, folder } }
+//   DELETE /admin/upload/files/:id
+//   POST   /admin/upload/actions/bulk-delete            { files: [ids], folders: [ids] }
+//   POST   /admin/upload/actions/bulk-move              { files, folders, destination }
+//   GET    /admin/upload/folders?parent=                 (subpastas; parent vazio = raiz)
+//   GET    /admin/upload/folder-tree
+//   GET    /admin/upload/folders/:id                     (com path: da raiz até ela)
+//   POST   /admin/upload/folders                         { data: { name, parent } }
+//   PUT    /admin/upload/folders/:id                     { data: { name?, parent? } }
+//   DELETE /admin/upload/folders/:id                     (com tudo o que tem dentro)
+//   GET    /admin/upload/stats
+//
+// API (como no Strapi; acções plugin::upload.find|findOne|create|delete)
+//   POST   /api/upload                                  multipart: files, fileInfo?
+//   GET    /api/upload/files                            GET /api/upload/files/:id
+//   DELETE /api/upload/files/:id
+//
+// Uma regra com ownOnly limita alterar e apagar aos ficheiros e pastas que o
+// próprio administrador criou.
+import web from "fogu:web"
+import fs from "fogu:fs"
+import regex from "fogu:regex"
+import * as errors from "../core/errors.fg"
+import * as http from "./http.fg"
+import { UPLOAD } from "../modules/admin/roles.fg"
+import { folderIdOf } from "../modules/media/files.fg"
+
+const DIGITS = regex.compile("^[0-9]{1,18}$")?
+const VERB = { read: "ver", create: "carregar", update: "alterar", delete: "apagar" }
+const REST_ACTION = { find: "read", findOne: "read", create: "create", delete: "delete" }
+
+fn idParam(ctx) {
+    const v = ctx.params.id
+    if typeof(v) != "str" || !DIGITS.test(v) { return nil, errors.notFound() }
+    return int(v)?, nil
+}
+
+fn body(ctx) {
+    const [b, e] = ctx.req.json()
+    if e != nil || typeof(b) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto JSON") }
+    return b, nil
+}
+
+// os ficheiros de um formulário multipart (campo files: um ou vários)
+fn formOf(ctx, dir) {
+    const [form, e] = ctx.req.form({ toDisk: dir })
+    if e != nil { return nil, errors.badRequest(`formulário multipart inválido: ${e.message}`) }
+    let files = []
+    const raw = form.files
+    if raw != nil {
+        const list = if typeof(raw) == "list" { raw } else { [raw] }
+        for f in list {
+            if typeof(f) != "str" { files.push(f) }
+        }
+    }
+    return { files: files, folder: form.folder, fileInfo: form.fileInfo }, nil
+}
+
+fn cleanup(form) {
+    for f in form.files {
+        if f.path != nil && fs.exists(f.path) { fs.remove(f.path) }
+    }
+}
+
+// media: { files: serviço de ficheiros, tmpDir }
+export fn mountAdmin(r, admins, media) {
+    const files = media.files
+
+    let guard = fn(ctx, action) {
+        const rule = admins.roles.allow(ctx.admin, action, UPLOAD)
+        if rule == nil { return nil, errors.forbidden(`sem permissão para ${VERB[action]} ficheiros da Media Library`) }
+        return rule, nil
+    }
+
+    // ownOnly: o ficheiro tem de ser do próprio
+    let ownFile = fn(ctx, rule, id) {
+        const owner = files.ownerOf(id)?
+        if rule.ownOnly && owner != ctx.admin.id { return nil, errors.forbidden("só pode fazer isto em ficheiros que carregou") }
+        return nil, nil
+    }
+
+    // ownOnly: pastas e tudo o que está dentro têm de ser do próprio
+    let ownAll = fn(ctx, rule, fileIds, folderIds) {
+        if !rule.ownOnly { return nil, nil }
+        const n = files.foreignCount(fileIds, folderIds, ctx.admin.id)?
+        if n > 0 { return nil, errors.forbidden("há ficheiros ou pastas que não criou: só pode fazer isto nos seus") }
+        return nil, nil
+    }
+
+    r.get("/upload/files", http.handle((ctx) => {
+        const rule = guard(ctx, "read")?
+        let p = {
+            page: ctx.query.page,
+            pageSize: ctx.query.pageSize,
+            q: ctx.query.q,
+            type: ctx.query.type,
+            sort: ctx.query.sort,
+            ownerId: if rule.ownOnly { ctx.admin.id } else { nil },
+        }
+        // folder ausente = todas as pastas (pesquisa); "" ou "root" = raiz
+        if ctx.query.has("folder") { p.folder = ctx.query.folder }
+        const res = files.list(p)?
+        return http.ok(res.results, { pagination: res.pagination }), nil
+    }))
+
+    r.get("/upload/files/:id", http.handle((ctx) => {
+        const rule = guard(ctx, "read")?
+        const id = idParam(ctx)?
+        if rule.ownOnly { ownFile(ctx, rule, id)? }
+        let f = files.get(id)?
+        f.usage = files.usage(id)?
+        return http.ok(f), nil
+    }))
+
+    r.post("/upload", http.handle((ctx) => {
+        guard(ctx, "create")?
+        const form = formOf(ctx, media.tmpDir)?
+        const [out, e] = files.upload(form.files, { folder: form.folder, fileInfo: form.fileInfo, actorId: ctx.admin.id })
+        cleanup(form)
+        if e != nil { return nil, e }
+        return http.ok(out, nil, 201), nil
+    }))
+
+    r.put("/upload/files/:id", http.handle((ctx) => {
+        const rule = guard(ctx, "update")?
+        const id = idParam(ctx)?
+        ownFile(ctx, rule, id)?
+        const data = http.data(ctx)?
+        return http.ok(files.update(id, data)?), nil
+    }))
+
+    r.delete("/upload/files/:id", http.handle((ctx) => {
+        const rule = guard(ctx, "delete")?
+        const id = idParam(ctx)?
+        ownFile(ctx, rule, id)?
+        return http.ok(files.remove(id)?), nil
+    }))
+
+    r.post("/upload/actions/bulk-delete", http.handle((ctx) => {
+        const rule = guard(ctx, "delete")?
+        const b = body(ctx)?
+        ownAll(ctx, rule, b.files ?? [], b.folders ?? [])?
+        return http.ok(files.removeMany(b)?), nil
+    }))
+
+    r.post("/upload/actions/bulk-move", http.handle((ctx) => {
+        const rule = guard(ctx, "update")?
+        const b = body(ctx)?
+        ownAll(ctx, rule, b.files ?? [], b.folders ?? [])?
+        return http.ok(files.move(b)?), nil
+    }))
+
+    r.get("/upload/stats", http.handle((ctx) => {
+        guard(ctx, "read")?
+        return http.ok(files.stats()?), nil
+    }))
+
+    // ------------------------------------------------------------ pastas
+
+    r.get("/upload/folders", http.handle((ctx) => {
+        guard(ctx, "read")?
+        const parent = folderIdOf(ctx.query.parent)?
+        return http.ok(files.folders(parent, ctx.query.sort)?), nil
+    }))
+
+    r.get("/upload/folder-tree", http.handle((ctx) => {
+        guard(ctx, "read")?
+        return http.ok(files.tree()?), nil
+    }))
+
+    r.get("/upload/folders/:id", http.handle((ctx) => {
+        guard(ctx, "read")?
+        const id = idParam(ctx)?
+        return http.ok(files.folder(id)?), nil
+    }))
+
+    r.post("/upload/folders", http.handle((ctx) => {
+        guard(ctx, "create")?
+        const data = http.data(ctx)?
+        return http.ok(files.createFolder(data, ctx.admin.id)?, nil, 201), nil
+    }))
+
+    r.put("/upload/folders/:id", http.handle((ctx) => {
+        const rule = guard(ctx, "update")?
+        const id = idParam(ctx)?
+        files.folder(id)?
+        ownAll(ctx, rule, [], [id])?
+        const data = http.data(ctx)?
+        return http.ok(files.updateFolder(id, data)?), nil
+    }))
+
+    r.delete("/upload/folders/:id", http.handle((ctx) => {
+        const rule = guard(ctx, "delete")?
+        const id = idParam(ctx)?
+        files.folder(id)?
+        ownAll(ctx, rule, [], [id])?
+        return http.ok(files.removeFolder(id)?), nil
+    }))
+}
+
+// caller(ctx) → { kind, user?, roleId? } (de rest.fg)
+export fn mountRest(router, caller, admins, endUsers, media) {
+    const files = media.files
+
+    let allow = fn(ctx, action) {
+        const c = caller(ctx)?
+        if c.kind == "admin" {
+            const rule = admins.roles.allow(c.user, REST_ACTION[action], UPLOAD)
+            if rule != nil { return { caller: c, rule: rule }, nil }
+        } else if endUsers.roles.allows(c.roleId, `${UPLOAD}.${action}`) {
+            return { caller: c, rule: { fields: nil, ownOnly: false } }, nil
+        }
+        return nil, errors.forbidden("sem permissão para esta acção da Media Library")
+    }
+
+    let ownerFilter = fn(a) {
+        return if a.caller.kind == "admin" && a.rule.ownOnly { a.caller.user.id } else { nil }
+    }
+
+    router.post("/upload", http.handle((ctx) => {
+        const a = allow(ctx, "create")?
+        const form = formOf(ctx, media.tmpDir)?
+        const actor = if a.caller.kind == "admin" { a.caller.user.id } else { nil }
+        const [out, e] = files.upload(form.files, { folder: form.folder, fileInfo: form.fileInfo, actorId: actor })
+        cleanup(form)
+        if e != nil { return nil, e }
+        return web.json(out, { status: 201 }), nil
+    }))
+
+    router.get("/upload/files", http.handle((ctx) => {
+        const a = allow(ctx, "find")?
+        const p = http.params(ctx)?
+        const pg = p.pagination ?? {}
+        const res = files.list({ page: pg.page, pageSize: pg.pageSize ?? 100, sort: p.sort, type: p.type, ownerId: ownerFilter(a) })?
+        return web.json(res.results.map((f) => strip(f))), nil
+    }))
+
+    router.get("/upload/files/:id", http.handle((ctx) => {
+        const a = allow(ctx, "findOne")?
+        const id = idParam(ctx)?
+        const owner = ownerFilter(a)
+        if owner != nil && files.ownerOf(id)? != owner { return nil, errors.notFound("ficheiro não encontrado") }
+        return web.json(strip(files.get(id)?)), nil
+    }))
+
+    router.delete("/upload/files/:id", http.handle((ctx) => {
+        const a = allow(ctx, "delete")?
+        const id = idParam(ctx)?
+        if ownerFilter(a) != nil && files.ownerOf(id)? != ownerFilter(a) { return nil, errors.forbidden("só pode apagar ficheiros que carregou") }
+        return web.json(strip(files.remove(id)?)), nil
+    }))
+}
+
+// a API pública não mostra quem carregou nem a árvore de pastas
+fn strip(f) {
+    let out = {}
+    for k, v in f {
+        if !["createdBy", "folder", "folderPath", "usage"].contains(k) { out[k] = v }
+    }
+    return out
+}

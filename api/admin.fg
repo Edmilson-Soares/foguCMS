@@ -26,6 +26,7 @@ import * as errors from "../core/errors.fg"
 import * as http from "./http.fg"
 import * as account from "./account.fg"
 import * as access from "./access.fg"
+import * as upload from "./upload.fg"
 import { requireSuperAdmin } from "./auth.fg"
 
 const BULK_MAX = 100
@@ -53,11 +54,12 @@ fn definitionBody(ctx) {
     return body, nil
 }
 
-export fn mount(app, cfg, schemas, docs, admins, endUsers) {
+export fn mount(app, cfg, schemas, docs, admins, endUsers, media) {
     let r = web.router()
     r.use(admins.auth.middleware(account.PUBLIC, http.fail))
     account.mount(r, admins)
     access.mount(r, schemas, admins, endUsers)
+    upload.mountAdmin(r, admins, media)
 
     // ---------------------------------------------------------- content types
 

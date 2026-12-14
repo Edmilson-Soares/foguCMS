@@ -1,26 +1,69 @@
 import { useMemo, useState } from "react";
-import { createFileRoute, getRouteApi, useBlocker, useNavigate, useRouter } from "@tanstack/react-router";
-import { Button, Description, Input, Label, Modal, TextField, toast } from "@heroui/react";
-import { ArrowDown, ArrowUp, Blocks, FileStack, File as FileIcon, Pencil, Plus, Trash2 } from "lucide-react";
+import {
+  createFileRoute,
+  getRouteApi,
+  useBlocker,
+  useNavigate,
+  useRouter,
+} from "@tanstack/react-router";
+import {
+  Button,
+  Description,
+  Input,
+  Label,
+  Modal,
+  TextField,
+  toast,
+} from "@heroui/react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Blocks,
+  FileStack,
+  File as FileIcon,
+  Pencil,
+  Plus,
+  Trash2,
+} from "lucide-react";
 import { Page } from "../../../components/AppShell";
 import { FieldDialog } from "../../../components/builder/FieldDialog";
 import { MigrationDialog } from "../../../components/builder/MigrationDialog";
 import { CardChoice, SwitchRow } from "../../../components/fields";
-import { CopyButton, EmptyState, IconButton, PageHeader, Pill } from "../../../components/ui";
+import {
+  CopyButton,
+  EmptyState,
+  IconButton,
+  PageHeader,
+  Pill,
+} from "../../../components/ui";
 import { api, ApiError } from "../../../lib/api";
 import { RELATION_META, TYPE_META, TypeBadge } from "../../../lib/attributes";
 import { describe, notifyError } from "../../../lib/errors";
 import { kebab, pluralize } from "../../../lib/format";
-import type { Attribute, Definition, Plan } from "../../../lib/types";
+import { KIND_META } from "../../../lib/media";
+import {
+  MEDIA_KINDS,
+  type Attribute,
+  type Definition,
+  type Plan,
+} from "../../../lib/types";
 
 export const Route = createFileRoute("/_app/content-types/$uid")({
-  loader: ({ params }) => (params.uid === "new" ? null : api.contentType(params.uid)),
+  loader: ({ params }) =>
+    params.uid === "new" ? null : api.contentType(params.uid),
   component: EditorRoute,
 });
 
 const parent = getRouteApi("/_app/content-types");
 
-const EMPTY: Definition = { kind: "collectionType", singularName: "", pluralName: "", displayName: "", draftAndPublish: true, attributes: [] };
+const EMPTY: Definition = {
+  kind: "collectionType",
+  singularName: "",
+  pluralName: "",
+  displayName: "",
+  draftAndPublish: true,
+  attributes: [],
+};
 const TEXTUAL = ["string", "text", "richtext", "email", "password", "uid"];
 const NUMERIC = ["integer", "biginteger", "float", "decimal"];
 
@@ -35,10 +78,26 @@ function clean(d: Definition): Definition {
         out.relation = a.relation;
         out.target = a.target;
         if (a.mappedBy) out.mappedBy = a.mappedBy;
-        if (a.onDelete && !a.mappedBy && (a.relation === "manyToOne" || a.relation === "oneToOne")) out.onDelete = a.onDelete;
+        if (
+          a.onDelete &&
+          !a.mappedBy &&
+          (a.relation === "manyToOne" || a.relation === "oneToOne")
+        )
+          out.onDelete = a.onDelete;
         return out;
       }
       if (a.required) out.required = true;
+      if (a.type === "media") {
+        if (a.multiple) out.multiple = true;
+        if (
+          a.allowedTypes &&
+          a.allowedTypes.length > 0 &&
+          a.allowedTypes.length < MEDIA_KINDS.length
+        )
+          out.allowedTypes = a.allowedTypes;
+        if (a.description) out.description = a.description;
+        return out;
+      }
       if (a.unique) out.unique = true;
       if (TEXTUAL.includes(a.type)) {
         if (a.minLength !== undefined) out.minLength = a.minLength;
@@ -71,7 +130,10 @@ function Editor() {
   const router = useRouter();
   const isNew = uid === "new";
 
-  const original = useMemo(() => (loaded ? loaded.definition : EMPTY), [loaded]);
+  const original = useMemo(
+    () => (loaded ? loaded.definition : EMPTY),
+    [loaded],
+  );
   const [def, setDef] = useState<Definition>(original);
   const [autoNames, setAutoNames] = useState(isNew);
   const [editing, setEditing] = useState<{ index: number | null } | null>(null);
@@ -82,15 +144,25 @@ function Editor() {
 
   const dirty = JSON.stringify(clean(def)) !== JSON.stringify(clean(original));
   useBlocker({
-    shouldBlockFn: () => dirty && !saved && !window.confirm("Há alterações por guardar neste modelo. Sair mesmo assim?"),
+    shouldBlockFn: () =>
+      dirty &&
+      !saved &&
+      !window.confirm(
+        "Há alterações por guardar neste modelo. Sair mesmo assim?",
+      ),
     enableBeforeUnload: () => dirty && !saved,
   });
 
-  const update = (patch: Partial<Definition>) => setDef((d) => ({ ...d, ...patch }));
+  const update = (patch: Partial<Definition>) =>
+    setDef((d) => ({ ...d, ...patch }));
   const setDisplayName = (name: string) => {
     if (autoNames) {
       const singular = kebab(name);
-      update({ displayName: name, singularName: singular, pluralName: pluralize(singular) });
+      update({
+        displayName: name,
+        singularName: singular,
+        pluralName: pluralize(singular),
+      });
     } else update({ displayName: name });
   };
 
@@ -120,17 +192,24 @@ function Editor() {
       if (isNew) {
         const r = await api.createContentType(clean(def));
         setSaved(true);
-        toast.success(`${def.displayName} criado`, { description: "Já pode criar conteúdo deste modelo." });
+        toast.success(`${def.displayName} criado`, {
+          description: "Já pode criar conteúdo deste modelo.",
+        });
         await router.invalidate();
         await navigate({ to: "/content-types/$uid", params: { uid: r.uid } });
       } else {
-        await api.updateContentType(uid, clean(def), plan.destructive.length > 0);
+        await api.updateContentType(
+          uid,
+          clean(def),
+          plan.destructive.length > 0,
+        );
         toast.success("Modelo actualizado");
         setPlan(null);
         await router.invalidate();
       }
     } catch (e) {
-      if (e instanceof ApiError && e.name === "DestructiveChangeError") setPlan(null);
+      if (e instanceof ApiError && e.name === "DestructiveChangeError")
+        setPlan(null);
       toast.danger(describe(e));
     } finally {
       setBusy(false);
@@ -153,19 +232,33 @@ function Editor() {
     }
   };
 
-  const editingAttr = editing && editing.index !== null ? def.attributes[editing.index] : null;
-  const otherNames = def.attributes.filter((_, i) => i !== editing?.index).map((a) => a.name);
-  const textFields = def.attributes.filter((a) => a.type === "string" || a.type === "text").map((a) => a.name);
-  const canSave = isNew ? def.displayName.trim() !== "" && def.singularName !== "" && def.pluralName !== "" : dirty;
+  const editingAttr =
+    editing && editing.index !== null ? def.attributes[editing.index] : null;
+  const otherNames = def.attributes
+    .filter((_, i) => i !== editing?.index)
+    .map((a) => a.name);
+  const textFields = def.attributes
+    .filter((a) => a.type === "string" || a.type === "text")
+    .map((a) => a.name);
+  const canSave = isNew
+    ? def.displayName.trim() !== "" &&
+      def.singularName !== "" &&
+      def.pluralName !== ""
+    : dirty;
 
   return (
     <Page>
       <PageHeader
-        crumbs={[{ label: "Content-Type Builder", to: "/content-types" }, { label: isNew ? "Novo modelo" : def.displayName }]}
+        crumbs={[
+          { label: "Content-Type Builder", to: "/content-types" },
+          { label: isNew ? "Novo modelo" : def.displayName },
+        ]}
         title={isNew ? def.displayName || "Novo modelo" : original.displayName}
         badge={
           <>
-            <Pill tone="accent">{def.kind === "singleType" ? "Single type" : "Collection type"}</Pill>
+            <Pill tone="accent">
+              {def.kind === "singleType" ? "Single type" : "Collection type"}
+            </Pill>
             {dirty && !isNew ? <Pill>Por guardar</Pill> : null}
           </>
         }
@@ -180,11 +273,25 @@ function Editor() {
         }
         actions={
           <>
-            {!isNew ? <IconButton label="Apagar modelo" icon={Trash2} variant="ghost" onPress={() => setConfirmDelete(true)} /> : null}
-            <Button variant="secondary" onPress={() => setEditing({ index: null })}>
+            {!isNew ? (
+              <IconButton
+                label="Apagar modelo"
+                icon={Trash2}
+                variant="ghost"
+                onPress={() => setConfirmDelete(true)}
+              />
+            ) : null}
+            <Button
+              variant="secondary"
+              onPress={() => setEditing({ index: null })}
+            >
               <Plus size={15} /> Adicionar campo
             </Button>
-            <Button onPress={review} isPending={busy && !plan} isDisabled={!canSave}>
+            <Button
+              onPress={review}
+              isPending={busy && !plan}
+              isDisabled={!canSave}
+            >
               {isNew ? "Rever e criar" : "Guardar"}
             </Button>
           </>
@@ -195,9 +302,15 @@ function Editor() {
         <section className="order-2 xl:order-1">
           <div className="mb-3 flex items-baseline justify-between">
             <h2 className="text-[15px] font-semibold">
-              Campos <span className="ml-1 text-[13px] font-normal text-muted tabular-nums">{def.attributes.length}</span>
+              Campos{" "}
+              <span className="ml-1 text-[13px] font-normal text-muted tabular-nums">
+                {def.attributes.length}
+              </span>
             </h2>
-            <span className="text-[12px] text-muted">Mais id, documentId, createdAt, updatedAt{def.draftAndPublish !== false ? ", publishedAt" : ""}</span>
+            <span className="text-[12px] text-muted">
+              Mais id, documentId, createdAt, updatedAt
+              {def.draftAndPublish !== false ? ", publishedAt" : ""}
+            </span>
           </div>
           {def.attributes.length === 0 ? (
             <EmptyState
@@ -218,9 +331,15 @@ function Editor() {
                   className={`group flex items-center gap-3.5 px-4 py-3 transition-colors hover:bg-surface-secondary/70 ${i > 0 ? "border-t border-separator" : ""}`}
                 >
                   <TypeBadge type={a.type} />
-                  <button type="button" className="min-w-0 flex-1 text-left" onClick={() => setEditing({ index: i })}>
+                  <button
+                    type="button"
+                    className="min-w-0 flex-1 text-left"
+                    onClick={() => setEditing({ index: i })}
+                  >
                     <div className="flex items-center gap-2">
-                      <span className="truncate font-mono text-[13.5px] font-medium">{a.name || <em className="text-muted">sem nome</em>}</span>
+                      <span className="truncate font-mono text-[13.5px] font-medium">
+                        {a.name || <em className="text-muted">sem nome</em>}
+                      </span>
                       {a.required ? <Pill>obrigatório</Pill> : null}
                       {a.unique ? <Pill>único</Pill> : null}
                       {a.private ? <Pill>privado</Pill> : null}
@@ -229,11 +348,25 @@ function Editor() {
                       {a.type === "relation" ? (
                         <>
                           {RELATION_META[a.relation ?? "manyToOne"].label} →{" "}
-                          <span className="text-foreground/80">{models.find((m) => m.uid === a.target)?.definition.displayName ?? a.target}</span>
+                          <span className="text-foreground/80">
+                            {models.find((m) => m.uid === a.target)?.definition
+                              .displayName ?? a.target}
+                          </span>
                           {a.mappedBy ? ` (inverso de ${a.mappedBy})` : ""}
                         </>
                       ) : a.type === "enumeration" ? (
                         `${TYPE_META[a.type].label} · ${(a.enum ?? []).join(", ")}`
+                      ) : a.type === "media" ? (
+                        [
+                          TYPE_META.media.label,
+                          a.multiple ? "vários ficheiros" : "um ficheiro",
+                          a.allowedTypes &&
+                          a.allowedTypes.length < MEDIA_KINDS.length
+                            ? a.allowedTypes
+                                .map((k) => KIND_META[k].plural.toLowerCase())
+                                .join(", ")
+                            : "qualquer tipo",
+                        ].join(" · ")
                       ) : a.type === "uid" && a.targetField ? (
                         `${TYPE_META[a.type].label} · a partir de ${a.targetField}`
                       ) : (
@@ -242,10 +375,32 @@ function Editor() {
                     </div>
                   </button>
                   <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
-                    <IconButton label="Subir" icon={ArrowUp} onPress={() => move(i, -1)} isDisabled={i === 0} />
-                    <IconButton label="Descer" icon={ArrowDown} onPress={() => move(i, 1)} isDisabled={i === def.attributes.length - 1} />
-                    <IconButton label="Editar" icon={Pencil} onPress={() => setEditing({ index: i })} />
-                    <IconButton label="Remover" icon={Trash2} onPress={() => update({ attributes: def.attributes.filter((_, j) => j !== i) })} />
+                    <IconButton
+                      label="Subir"
+                      icon={ArrowUp}
+                      onPress={() => move(i, -1)}
+                      isDisabled={i === 0}
+                    />
+                    <IconButton
+                      label="Descer"
+                      icon={ArrowDown}
+                      onPress={() => move(i, 1)}
+                      isDisabled={i === def.attributes.length - 1}
+                    />
+                    <IconButton
+                      label="Editar"
+                      icon={Pencil}
+                      onPress={() => setEditing({ index: i })}
+                    />
+                    <IconButton
+                      label="Remover"
+                      icon={Trash2}
+                      onPress={() =>
+                        update({
+                          attributes: def.attributes.filter((_, j) => j !== i),
+                        })
+                      }
+                    />
                   </div>
                 </li>
               ))}
@@ -266,7 +421,11 @@ function Editor() {
           <div className="rounded-[14px] bg-surface p-5 shadow-surface">
             <h2 className="mb-4 text-[14px] font-semibold">Configuração</h2>
             <div className="flex flex-col gap-4">
-              <TextField value={def.displayName} onChange={setDisplayName} isRequired>
+              <TextField
+                value={def.displayName}
+                onChange={setDisplayName}
+                isRequired
+              >
                 <Label>Nome</Label>
                 <Input placeholder="Article" />
               </TextField>
@@ -281,7 +440,10 @@ function Editor() {
                   isRequired
                 >
                   <Label>Singular</Label>
-                  <Input placeholder="article" className="font-mono text-[13px]" />
+                  <Input
+                    placeholder="article"
+                    className="font-mono text-[13px]"
+                  />
                 </TextField>
                 <TextField
                   value={def.pluralName}
@@ -292,17 +454,35 @@ function Editor() {
                   isRequired
                 >
                   <Label>Plural</Label>
-                  <Input placeholder="articles" className="font-mono text-[13px]" />
+                  <Input
+                    placeholder="articles"
+                    className="font-mono text-[13px]"
+                  />
                 </TextField>
               </div>
-              <Description className="-mt-2 font-mono text-[11.5px]">/api/{(def.kind === "singleType" ? def.singularName : def.pluralName) || "…"}</Description>
+              <Description className="-mt-2 font-mono text-[11.5px]">
+                /api/
+                {(def.kind === "singleType"
+                  ? def.singularName
+                  : def.pluralName) || "…"}
+              </Description>
               <CardChoice
                 label="Tipo de modelo"
                 value={def.kind}
                 onChange={(k) => update({ kind: k })}
                 options={[
-                  { id: "collectionType", icon: <FileStack size={16} className="text-ember-500" />, title: "Collection", description: "Várias entradas" },
-                  { id: "singleType", icon: <FileIcon size={16} className="text-ember-500" />, title: "Single", description: "Uma só entrada" },
+                  {
+                    id: "collectionType",
+                    icon: <FileStack size={16} className="text-ember-500" />,
+                    title: "Collection",
+                    description: "Várias entradas",
+                  },
+                  {
+                    id: "singleType",
+                    icon: <FileIcon size={16} className="text-ember-500" />,
+                    title: "Single",
+                    description: "Uma só entrada",
+                  },
                 ]}
               />
               <div className="-my-1">
@@ -327,13 +507,25 @@ function Editor() {
         textFields={textFields}
         onClose={() => setEditing(null)}
         onSave={(a) => {
-          if (editing?.index === null || editing === null) update({ attributes: [...def.attributes, a] });
-          else update({ attributes: def.attributes.map((x, j) => (j === editing.index ? a : x)) });
+          if (editing?.index === null || editing === null)
+            update({ attributes: [...def.attributes, a] });
+          else
+            update({
+              attributes: def.attributes.map((x, j) =>
+                j === editing.index ? a : x,
+              ),
+            });
           setEditing(null);
         }}
       />
 
-      <MigrationDialog plan={plan} isNew={isNew} pending={busy} onClose={() => setPlan(null)} onApply={apply} />
+      <MigrationDialog
+        plan={plan}
+        isNew={isNew}
+        pending={busy}
+        onClose={() => setPlan(null)}
+        onApply={apply}
+      />
 
       <Modal.Backdrop isOpen={confirmDelete} onOpenChange={setConfirmDelete}>
         <Modal.Container>
@@ -346,7 +538,9 @@ function Editor() {
             </Modal.Header>
             <Modal.Body>
               <p className="text-sm text-muted">
-                A tabela e <strong className="text-foreground">todo o conteúdo</strong> deste modelo são apagados. Esta acção não pode ser desfeita.
+                A tabela e{" "}
+                <strong className="text-foreground">todo o conteúdo</strong>{" "}
+                deste modelo são apagados. Esta acção não pode ser desfeita.
               </p>
             </Modal.Body>
             <Modal.Footer>

@@ -17,6 +17,9 @@ import * as dbx from "../../core/db.fg"
 export const SUPER = "super-admin"
 export const ACTIONS = ["read", "create", "update", "delete", "publish"]
 export const ALL = "*"
+// Media Library: um sujeito próprio, que "*" não cobre (sem publish nem fields)
+export const UPLOAD = "plugin::upload"
+export const UPLOAD_ACTIONS = ["read", "create", "update", "delete"]
 
 const CODE = regex.compile("^[a-z][a-z0-9-]{1,39}$")?
 const NOT_CODE = regex.compile("[^a-z0-9]+")?
@@ -81,14 +84,15 @@ fn checkPermissions(list, schemas, issues) {
         if typeof(p) != "map" { issues.push({ path: path, message: "tem de ser um objecto" }); continue }
         if !ACTIONS.contains(p.action) { issues.push({ path: `${path}.action`, message: `uma de: ${ACTIONS.join(", ")}` }); continue }
         const subject = p.subject
-        const schema = if subject == ALL { nil } else { schemas.get(subject) }
-        if subject != ALL && schema == nil { issues.push({ path: `${path}.subject`, message: `modelo desconhecido: ${subject}` }); continue }
+        if subject == UPLOAD && !UPLOAD_ACTIONS.contains(p.action) { issues.push({ path: `${path}.action`, message: `na Media Library: ${UPLOAD_ACTIONS.join(", ")}` }); continue }
+        const schema = if subject == ALL || subject == UPLOAD { nil } else { schemas.get(subject) }
+        if subject != ALL && subject != UPLOAD && schema == nil { issues.push({ path: `${path}.subject`, message: `modelo desconhecido: ${subject}` }); continue }
         const key = `${p.action} ${subject}`
         if seen.contains(key) { issues.push({ path: path, message: "permissão repetida" }); continue }
         seen.push(key)
         let fields = nil
         if p.fields != nil {
-            if subject == ALL { issues.push({ path: `${path}.fields`, message: "só para um modelo concreto" }); continue }
+            if subject == ALL || subject == UPLOAD { issues.push({ path: `${path}.fields`, message: "só para um modelo concreto" }); continue }
             if typeof(p.fields) != "list" { issues.push({ path: `${path}.fields`, message: "tem de ser uma lista de campos" }); continue }
             fields = []
             for f in p.fields {
@@ -153,6 +157,7 @@ export fn create(db) {
         if byAction == nil { return nil }
         const bySubject = byAction[action]
         if bySubject == nil { return nil }
+        if uid == UPLOAD { return bySubject[UPLOAD] }
         return bySubject[uid] ?? bySubject[ALL]
     }
 

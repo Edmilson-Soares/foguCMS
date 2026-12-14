@@ -16,6 +16,7 @@ import {
   ToggleRight,
   Type,
   Fingerprint,
+  Image as ImageIcon,
   AlignLeft,
   type LucideIcon,
 } from "lucide-react";
@@ -36,6 +37,7 @@ const TONES = {
   bool: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
   relation: "bg-ember-500/12 text-ember-600 dark:text-ember-400",
   misc: "bg-zinc-500/10 text-zinc-600 dark:text-zinc-300",
+  media: "bg-pink-500/10 text-pink-600 dark:text-pink-400",
 };
 
 export const TYPE_META: Record<AttributeType, TypeMeta> = {
@@ -56,6 +58,7 @@ export const TYPE_META: Record<AttributeType, TypeMeta> = {
   time: { label: "Hora", description: "Hora do dia", icon: Clock, group: "Data", tone: TONES.date },
   json: { label: "JSON", description: "Dados estruturados livres", icon: Braces, group: "Outros", tone: TONES.misc },
   relation: { label: "Relação", description: "Liga a outro modelo", icon: Link2, group: "Outros", tone: TONES.relation },
+  media: { label: "Media", description: "Imagens, vídeos e ficheiros", icon: ImageIcon, group: "Outros", tone: TONES.media },
 };
 
 export const RELATION_META: Record<RelationKind, { label: string; short: string; description: string }> = {

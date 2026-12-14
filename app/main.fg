@@ -33,7 +33,8 @@ let docs = content.create(db, registry, bus)
 let state = { ready: true }
 let app = server.build(cfg, db, registry, docs, state)
 
-let [srv, le] = app.listen(`${cfg.host}:${cfg.port}`, { quiet: true, maxBody: cfg.maxBody })
+// corpos acima de 1 MB vão para disco (uploads da Media Library), até ao máximo de um upload
+let [srv, le] = app.listen(`${cfg.host}:${cfg.port}`, { quiet: true, maxBody: cfg.maxBody, bodyToDisk: "1mb", maxDiskBody: cfg.upload.maxSize })
 if le != nil { die("não consegui abrir a porta", le) }
 log.info("fogucms pronto", { url: `http://${cfg.host}:${cfg.port}` })
 if cfg.adminToken != nil { log.warn("token de serviço activo (FOGUCMS_ADMIN_TOKEN): vale como super-admin") }

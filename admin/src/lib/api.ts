@@ -10,6 +10,10 @@ import type {
   EndUserRole,
   Entry,
   InitInfo,
+  MediaFile,
+  MediaFolder,
+  MediaQuery,
+  MediaStats,
   MyPermissions,
   Pagination,
   Permission,
@@ -91,6 +95,53 @@ export function queryString(params: Record<string, unknown>, prefix = ""): strin
   return parts.join("&");
 }
 
+// URL absoluto de um ficheiro (no disco local o servidor devolve /uploads/…)
+export function fileUrl(url: string): string {
+  return /^https?:\/\//.test(url) ? url : BASE + url;
+}
+
+export interface UploadProgress {
+  loaded: number;
+  total: number;
+}
+
+// upload multipart com progresso (fetch não o dá); devolve os ficheiros criados
+export function uploadFiles(
+  files: File[],
+  opts: { folder?: number | null; fileInfo?: Record<string, unknown>[]; onProgress?: (p: UploadProgress) => void; signal?: AbortSignal } = {},
+): Promise<MediaFile[]> {
+  return new Promise((resolve, reject) => {
+    const form = new FormData();
+    for (const f of files) form.append("files", f, f.name);
+    if (opts.folder != null) form.append("folder", String(opts.folder));
+    for (const info of opts.fileInfo ?? []) form.append("fileInfo", JSON.stringify(info));
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", BASE + "/admin/upload");
+    const token = getToken();
+    if (token) xhr.setRequestHeader("authorization", `Bearer ${token}`);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) opts.onProgress?.({ loaded: e.loaded, total: e.total });
+    };
+    xhr.onload = () => {
+      let json: { data?: MediaFile[]; error?: { name?: string; message?: string; details?: Record<string, unknown> } } | null = null;
+      try {
+        json = JSON.parse(xhr.responseText);
+      } catch {
+        json = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && json?.data) return resolve(json.data);
+      if (xhr.status === 401) setToken(null);
+      const e = json?.error;
+      const tooBig = xhr.status === 413 ? "O ficheiro excede o tamanho máximo permitido pelo servidor" : undefined;
+      reject(new ApiError(xhr.status, e?.name ?? "Error", tooBig ?? e?.message ?? `Erro ${xhr.status}`, e?.details ?? {}));
+    };
+    xhr.onerror = () => reject(new ApiError(0, "NetworkError", `Não foi possível contactar o servidor em ${BASE}`, {}));
+    xhr.onabort = () => reject(new ApiError(0, "AbortError", "Envio cancelado", {}));
+    opts.signal?.addEventListener("abort", () => xhr.abort());
+    xhr.send(form);
+  });
+}
+
 export const api = {
   base: BASE,
 
@@ -151,6 +202,32 @@ export const api = {
   deleteEndUserRole: async (id: number) => {
     await request("DELETE", `/admin/end-user-roles/${id}`);
   },
+
+  // ------------------------------------------------------------ Media Library (fase 4)
+  files: async (params: MediaQuery) => {
+    const { folder, ...rest } = params;
+    let qs = queryString(rest);
+    if (folder !== undefined) qs = (qs ? qs + "&" : "") + `folder=${folder === null ? "root" : folder}`;
+    const r = await request<MediaFile[]>("GET", `/admin/upload/files${qs ? "?" + qs : ""}`);
+    return { data: r.data, pagination: (r.meta.pagination ?? {}) as Pagination };
+  },
+  file: async (id: number) => (await request<MediaFile>("GET", `/admin/upload/files/${id}`)).data,
+  updateFile: async (id: number, data: { name?: string; alternativeText?: string | null; caption?: string | null; folder?: number | null }) =>
+    (await request<MediaFile>("PUT", `/admin/upload/files/${id}`, { data })).data,
+  deleteFile: async (id: number) => (await request<MediaFile>("DELETE", `/admin/upload/files/${id}`)).data,
+  bulkDeleteMedia: async (files: number[], folders: number[]) =>
+    (await request<{ files: number; folders: number }>("POST", "/admin/upload/actions/bulk-delete", { files, folders })).data,
+  bulkMoveMedia: async (files: number[], folders: number[], destination: number | null) =>
+    (await request<{ files: number; folders: number }>("POST", "/admin/upload/actions/bulk-move", { files, folders, destination })).data,
+  folders: async (parent: number | null, sort?: string) =>
+    (await request<MediaFolder[]>("GET", `/admin/upload/folders?parent=${parent ?? ""}${sort ? `&sort=${enc(sort)}` : ""}`)).data,
+  folderTree: async () => (await request<MediaFolder[]>("GET", "/admin/upload/folder-tree")).data,
+  folder: async (id: number) => (await request<MediaFolder>("GET", `/admin/upload/folders/${id}`)).data,
+  createFolder: async (name: string, parent: number | null) => (await request<MediaFolder>("POST", "/admin/upload/folders", { data: { name, parent } })).data,
+  updateFolder: async (id: number, data: { name?: string; parent?: number | null }) =>
+    (await request<MediaFolder>("PUT", `/admin/upload/folders/${id}`, { data })).data,
+  deleteFolder: async (id: number) => (await request<{ files: number; folders: number }>("DELETE", `/admin/upload/folders/${id}`)).data,
+  mediaStats: async () => (await request<MediaStats>("GET", "/admin/upload/stats")).data,
 
   dashboard: async () => (await request<Dashboard>("GET", "/admin/dashboard")).data,
 

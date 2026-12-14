@@ -18,7 +18,7 @@ describe("validação das definições", () => {
                 { name: "ok", type: "nope" },
                 { name: "dup", type: "string", unique: true },
                 { name: "dup", type: "integer", minLength: 3 },
-                { name: "pic", type: "media" },
+                { name: "pic", type: "component" },
             ],
         }
         const paths = definition.validate(bad, {}).map((e) => e.path)

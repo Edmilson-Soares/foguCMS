@@ -14,6 +14,9 @@ export const PUBLIC = "public"
 export const AUTHENTICATED = "authenticated"
 export const COLLECTION_ACTIONS = ["find", "findOne", "create", "update", "delete"]
 export const SINGLE_ACTIONS = ["find", "update", "delete"]
+// Media Library: "plugin::upload.<acção>"
+export const UPLOAD = "plugin::upload"
+export const UPLOAD_ACTIONS = ["find", "findOne", "create", "delete"]
 const BUILT_IN = ["public", "authenticated"]
 
 fn toRole(row) {
@@ -58,6 +61,11 @@ fn checkPermissions(list, schemas, issues) {
     let out = []
     for i, action in list {
         const parts = if typeof(action) == "str" { split(action) } else { nil }
+        if parts != nil && parts[0] == UPLOAD {
+            if !UPLOAD_ACTIONS.contains(parts[1]) { issues.push({ path: `permissions.${i}`, message: `acção desconhecida: ${action}` }) }
+            else if !out.contains(action) { out.push(action) }
+            continue
+        }
         const schema = if parts == nil { nil } else { schemas.get(parts[0]) }
         if schema == nil {
             issues.push({ path: `permissions.${i}`, message: `acção desconhecida: ${action}` })

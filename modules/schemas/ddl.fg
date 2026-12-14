@@ -34,11 +34,22 @@ fn addAttribute(schema, a) {
             out.push(`ALTER TABLE ${j} ADD CONSTRAINT ${q(shortName("fk", [r.joinTable, "target"]))} FOREIGN KEY (target_document_id) REFERENCES fogucms_documents (document_id) ON DELETE ${joinFkAction(r.onDelete)}`)
             out.push(`CREATE INDEX ${q(shortName("ix", [r.joinTable, "target"]))} ON ${j} (target_document_id)`)
         }
+    } else if a.media != nil {
+        const j = q(a.media.joinTable)
+        out.push(`CREATE TABLE ${j} (entry_id bigint NOT NULL REFERENCES ${t} (id) ON DELETE CASCADE, file_id bigint NOT NULL REFERENCES fogucms_files (id) ON DELETE CASCADE, position int NOT NULL, PRIMARY KEY (entry_id, file_id))`)
+        out.push(`CREATE INDEX ${q(shortName("ix", [a.media.joinTable, "file"]))} ON ${j} (file_id)`)
     } else {
         out.push(`ALTER TABLE ${t} ADD COLUMN ${q(a.column)} ${a.sqlType}`)
     }
     for s in uniqueIndexes(schema, a) { out.push(s) }
     return out
+}
+
+// como um atributo é guardado: coluna, relação ou ficheiros
+fn storageKind(a) {
+    if a.relation != nil { return "relation" }
+    if a.media != nil { return "media" }
+    return "column"
 }
 
 fn uniqueIndexes(schema, a) {
@@ -61,6 +72,8 @@ fn dropAttribute(schema, a) {
     if a.relation != nil {
         if a.relation.column != nil { out.push(`ALTER TABLE ${q(schema.table)} DROP COLUMN ${q(a.relation.column)}`) }
         if a.relation.joinTable != nil { out.push(`DROP TABLE ${q(a.relation.joinTable)}`) }
+    } else if a.media != nil {
+        out.push(`DROP TABLE ${q(a.media.joinTable)}`)
     } else {
         out.push(`ALTER TABLE ${q(schema.table)} DROP COLUMN ${q(a.column)}`)
     }
@@ -94,6 +107,7 @@ export fn drop(schema) {
     let out = []
     for a in schema.attributes {
         if a.relation != nil && a.relation.joinTable != nil { out.push(`DROP TABLE IF EXISTS ${q(a.relation.joinTable)}`) }
+        if a.media != nil { out.push(`DROP TABLE IF EXISTS ${q(a.media.joinTable)}`) }
     }
     out.push(`DROP TABLE IF EXISTS ${q(schema.table)}`)
     return out
@@ -122,10 +136,14 @@ export fn diff(old, next) {
             for s in addAttribute(next, a) { statements.push(s) }
             continue
         }
-        if (before.relation == nil) != (a.relation == nil) {
+        if storageKind(before) != storageKind(a) {
             destructive.push({ path: a.name, message: `o tipo muda de ${before.type} para ${a.type}` })
             for s in dropAttribute(old, before) { statements.push(s) }
             for s in addAttribute(next, a) { statements.push(s) }
+            continue
+        }
+        if a.media != nil {
+            // multiple e allowedTypes não mudam o armazenamento
             continue
         }
         if a.relation != nil {
@@ -179,9 +197,14 @@ export fn diff(old, next) {
         const list = cols.map((c) => q(c)).join(", ")
         statements.push(`INSERT INTO ${t} (${list}) SELECT ${list} FROM ${t} WHERE published_at IS NOT NULL`)
         for a in next.attributes {
-            if a.relation == nil || a.relation.joinTable == nil || old.byName[a.name] == nil { continue }
-            const j = q(a.relation.joinTable)
-            statements.push(`INSERT INTO ${j} (entry_id, target_document_id, position) SELECT d.id, l.target_document_id, l.position FROM ${j} l JOIN ${t} p ON p.id = l.entry_id AND p.published_at IS NOT NULL JOIN ${t} d ON d.document_id = p.document_id AND d.published_at IS NULL`)
+            if old.byName[a.name] == nil { continue }
+            if a.relation != nil && a.relation.joinTable != nil {
+                const j = q(a.relation.joinTable)
+                statements.push(`INSERT INTO ${j} (entry_id, target_document_id, position) SELECT d.id, l.target_document_id, l.position FROM ${j} l JOIN ${t} p ON p.id = l.entry_id AND p.published_at IS NOT NULL JOIN ${t} d ON d.document_id = p.document_id AND d.published_at IS NULL`)
+            } else if a.media != nil {
+                const j = q(a.media.joinTable)
+                statements.push(`INSERT INTO ${j} (entry_id, file_id, position) SELECT d.id, l.file_id, l.position FROM ${j} l JOIN ${t} p ON p.id = l.entry_id AND p.published_at IS NOT NULL JOIN ${t} d ON d.document_id = p.document_id AND d.published_at IS NULL`)
+            }
         }
     }
 

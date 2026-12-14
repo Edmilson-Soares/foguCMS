@@ -16,6 +16,52 @@ fn integer(env, name, fallback, min, max) {
     return n, nil
 }
 
+const SIZE = "^[0-9]{1,6}(kb|mb|gb)$"
+
+// "50mb" → bytes
+export fn sizeOf(v) {
+    const n = int(v.slice(0, len(v) - 2))?
+    const unit = v.slice(len(v) - 2)
+    const mult = if unit == "kb" { 1024 } else if unit == "mb" { 1024 * 1024 } else { 1024 * 1024 * 1024 }
+    return n * mult, nil
+}
+
+// armazenamento da Media Library (fase 4)
+fn upload(env) {
+    const provider = text(env, "FOGUCMS_UPLOAD_PROVIDER", "local")
+    if provider != "local" && provider != "s3" { return nil, error("FOGUCMS_UPLOAD_PROVIDER: local ou s3") }
+    const max = text(env, "FOGUCMS_UPLOAD_MAX_SIZE", "50mb").lower()
+    if !regex.matches(max, SIZE) { return nil, error("FOGUCMS_UPLOAD_MAX_SIZE: um tamanho como 50mb") }
+    let s3 = nil
+    if provider == "s3" {
+        const bucket = text(env, "FOGUCMS_S3_BUCKET", nil)
+        const key = text(env, "FOGUCMS_S3_ACCESS_KEY_ID", nil)
+        const secret = text(env, "FOGUCMS_S3_SECRET_ACCESS_KEY", nil)
+        if bucket == nil || key == nil || secret == nil {
+            return nil, error("com FOGUCMS_UPLOAD_PROVIDER=s3 são precisos FOGUCMS_S3_BUCKET, FOGUCMS_S3_ACCESS_KEY_ID e FOGUCMS_S3_SECRET_ACCESS_KEY")
+        }
+        let publicUrl = text(env, "FOGUCMS_S3_PUBLIC_URL", nil)
+        if publicUrl != nil { while publicUrl.ends_with("/") { publicUrl = publicUrl.slice(0, len(publicUrl) - 1) } }
+        s3 = {
+            bucket: bucket,
+            region: text(env, "FOGUCMS_S3_REGION", "us-east-1"),
+            endpoint: text(env, "FOGUCMS_S3_ENDPOINT", nil),
+            accessKey: key,
+            secretKey: secret,
+            pathStyle: text(env, "FOGUCMS_S3_PATH_STYLE", "false") == "true",
+            publicUrl: publicUrl,
+            prefix: text(env, "FOGUCMS_S3_PREFIX", ""),
+        }
+    }
+    return {
+        provider: provider,
+        dir: text(env, "FOGUCMS_UPLOAD_DIR", "public/uploads"),
+        maxSize: max,
+        maxBytes: sizeOf(max)?,
+        s3: s3,
+    }, nil
+}
+
 export fn load(env) {
     const url = text(env, "FOGUCMS_DATABASE_URL", nil)
     if url == nil { return nil, error("falta FOGUCMS_DATABASE_URL") }
@@ -29,6 +75,7 @@ export fn load(env) {
     }
     const port = integer(env, "FOGUCMS_PORT", 1337, 1, 65535)?
     const pool = integer(env, "FOGUCMS_DB_POOL", 10, 1, 200)?
+    const up = upload(env)?
     return {
         databaseUrl: url,
         pool: pool,
@@ -36,6 +83,7 @@ export fn load(env) {
         port: port,
         maxBody: text(env, "FOGUCMS_MAX_BODY", "10mb"),
         adminToken: token,
+        upload: up,
         // origens do painel administrativo (ex.: http://localhost:5173), separadas por vírgulas
         corsOrigins: text(env, "FOGUCMS_CORS_ORIGINS", "").split(",").map((o) => o.trim()).filter((o) => o != ""),
     }, nil

@@ -1,6 +1,7 @@
 // Aplicação HTTP: segurança, CORS, saúde, API REST e API de administração.
 import web from "fogu:web"
 import log from "fogu:log"
+import fs from "fogu:fs"
 import * as errors from "../core/errors.fg"
 import * as http from "../api/http.fg"
 import * as rest from "../api/rest.fg"
@@ -12,6 +13,24 @@ import * as adminSettings from "../modules/admin/settings.fg"
 import * as adminRoles from "../modules/admin/roles.fg"
 import * as upUsers from "../modules/users/users.fg"
 import * as upRoles from "../modules/users/roles.fg"
+import * as storage from "../modules/media/storage.fg"
+import * as mediaFiles from "../modules/media/files.fg"
+
+// configuração da Media Library por omissão (testes, ou sem FOGUCMS_UPLOAD_*)
+const UPLOAD_DEFAULT = { provider: "local", dir: "public/uploads", maxSize: "50mb", maxBytes: 52428800, s3: nil }
+
+// ficheiros e pastas (fase 4)
+export fn mediaServices(cfg, db, schemas) {
+    const up = cfg.upload ?? UPLOAD_DEFAULT
+    const provider = storage.create(up)?
+    const tmpDir = fs.tempDir() + "fogucms-uploads"
+    fs.mkdir(tmpDir)
+    return {
+        files: mediaFiles.create(db, provider, schemas, { maxBytes: up.maxBytes, maxSize: up.maxSize }),
+        storage: provider,
+        tmpDir: tmpDir,
+    }, nil
+}
 
 // administradores, sessões, papéis e definições (fases 2 e 3)
 export fn services(cfg, db) {
@@ -37,6 +56,8 @@ export fn build(cfg, db, schemas, docs, state) {
     if ae != nil { panic(`não consegui carregar as definições: ${ae.message}`) }
     const [endUsers, ue] = endUserServices(db)
     if ue != nil { panic(`não consegui carregar os papéis da API: ${ue.message}`) }
+    const [media, me] = mediaServices(cfg, db, schemas)
+    if me != nil { panic(`não consegui preparar a media library: ${me.message}`) }
     let app = web.app()
     app.use(web.securityHeaders())
     if len(cfg.corsOrigins) > 0 {
@@ -63,8 +84,21 @@ export fn build(cfg, db, schemas, docs, state) {
         return web.json({ status: if ready { "ready" } else { "not_ready" } }, { status: if ready { 200 } else { 503 } })
     })
 
-    rest.mount(app, cfg, schemas, docs, admins, endUsers)
-    admin.mount(app, cfg, schemas, docs, admins, endUsers)
+    // ficheiros no disco local: nunca executam nada no browser (sandbox, nosniff)
+    if media.storage.dir != nil {
+        let files = web.router()
+        files.use(web.securityHeaders({ csp: "default-src 'none'; style-src 'unsafe-inline'; sandbox" }))
+        const root = media.storage.dir
+        files.get("/:name", (ctx) => {
+            const name = ctx.params.name
+            if !fs.exists(`${root}/${name}`) || name.contains("/") || name.contains("\\") { return http.fail(ctx, errors.notFound()) }
+            return web.file(name, { root: root })
+        })
+        app.use("/uploads", files)
+    }
+
+    rest.mount(app, cfg, schemas, docs, admins, endUsers, media)
+    admin.mount(app, cfg, schemas, docs, admins, endUsers, media)
 
     app.all("*", (ctx) => http.fail(ctx, errors.notFound()))
     app.onError((ctx, e) => {

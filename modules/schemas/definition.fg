@@ -35,10 +35,14 @@ export const TYPES = {
     time: "time",
     json: "jsonb",
     relation: nil,
+    media: nil,
 }
 
 // fases seguintes da especificação
-const LATER = { media: "fase 4", component: "fase 5", dynamiczone: "fase 5" }
+const LATER = { component: "fase 5", dynamiczone: "fase 5" }
+
+// tipos de ficheiro que um campo media pode aceitar
+export const MEDIA_TYPES = ["images", "videos", "audios", "files"]
 
 export const RELATIONS = ["oneToOne", "manyToOne", "oneToMany", "manyToMany"]
 const ON_DELETE = ["setNull", "restrict"]
@@ -59,7 +63,7 @@ const ENUM_VALUE = regex.compile("^[A-Za-z][A-Za-z0-9_-]{0,63}$")?
 
 const OPTIONS = ["name", "type", "required", "unique", "private", "default", "description",
     "minLength", "maxLength", "min", "max", "enum", "targetField",
-    "relation", "target", "mappedBy", "inversedBy", "onDelete"]
+    "relation", "target", "mappedBy", "inversedBy", "onDelete", "multiple", "allowedTypes"]
 const DEFINITION_KEYS = ["kind", "singularName", "pluralName", "displayName", "description", "draftAndPublish", "attributes"]
 
 export fn uidOf(singularName) { return `api::${singularName}.${singularName}` }
@@ -178,6 +182,24 @@ export fn validate(def, known) {
         }
         if a.type == "password" && a.default != nil { add(`${p}.default`, "uma password não tem valor por omissão") }
         if a.type != "uid" && a.targetField != nil { add(`${p}.targetField`, "só para o tipo uid") }
+        if a.type == "media" {
+            if a.multiple != nil && typeof(a.multiple) != "bool" { add(`${p}.multiple`, "tem de ser true ou false") }
+            if a.unique == true { add(`${p}.unique`, "não se aplica ao tipo media") }
+            if a.default != nil { add(`${p}.default`, "um campo media não tem valor por omissão") }
+            if a.allowedTypes != nil {
+                if typeof(a.allowedTypes) != "list" || len(a.allowedTypes) == 0 {
+                    add(`${p}.allowedTypes`, `lista com um ou mais de: ${MEDIA_TYPES.join(", ")}`)
+                } else {
+                    for t in a.allowedTypes {
+                        if !MEDIA_TYPES.contains(t) { add(`${p}.allowedTypes`, `valor inválido: ${t}`) }
+                    }
+                }
+            }
+        } else {
+            for opt in ["multiple", "allowedTypes"] {
+                if a[opt] != nil { add(`${p}.${opt}`, "só para o tipo media") }
+            }
+        }
         if a.type == "relation" {
             validateRelation(a, p, def, uid, known, add)
         } else {
@@ -264,6 +286,8 @@ export fn compile(def) {
             column: nil,
             sqlType: TYPES[a.type],
             relation: nil,
+            // campo media: ficheiros ligados numa tabela de junção
+            media: nil,
         }
         if a.type == "relation" {
             const toOne = a.relation == "manyToOne" || a.relation == "oneToOne"
@@ -287,6 +311,13 @@ export fn compile(def) {
                 rel.joinTable = shortName("rel", [table, a.name])
             }
             c.relation = rel
+            c.unique = false
+        } else if a.type == "media" {
+            c.media = {
+                multiple: a.multiple == true,
+                allowedTypes: a.allowedTypes ?? MEDIA_TYPES,
+                joinTable: shortName("med", [table, a.name]),
+            }
             c.unique = false
         } else {
             c.column = ident.snake(a.name)

@@ -1,0 +1,52 @@
+// Forma de um ficheiro da Media Library, partilhada pelo serviço de ficheiros
+// e pelo serviço de conteúdos (campos media populados).
+
+// colunas de fogucms_files (nunca "*"), sobre o alias `f`
+export fn columns(f = "f") {
+    return [
+        "id", "document_id", "name", "alternative_text", "caption", "width", "height", "formats",
+        "hash", "ext", "mime", "url", "provider", "provider_metadata", "folder_id", "created_by_id",
+        "created_at", "updated_at",
+    ].map((c) => `${f}.${c}`).join(", ") + `, ${f}.size::float8 AS size`
+}
+
+// linha → ficheiro na forma do Strapi
+export fn toFile(row) {
+    return {
+        id: row.id,
+        documentId: row.document_id,
+        name: row.name,
+        alternativeText: row.alternative_text,
+        caption: row.caption,
+        width: row.width,
+        height: row.height,
+        formats: row.formats,
+        hash: row.hash,
+        ext: row.ext,
+        mime: row.mime,
+        size: row.size,
+        url: row.url,
+        previewUrl: nil,
+        provider: row.provider,
+        provider_metadata: row.provider_metadata,
+        folderId: row.folder_id,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+    }
+}
+
+// grupo de um tipo MIME, como nos allowedTypes de um campo media
+export fn kindOf(mime) {
+    if mime.starts_with("image/") { return "images" }
+    if mime.starts_with("video/") { return "videos" }
+    if mime.starts_with("audio/") { return "audios" }
+    return "files"
+}
+
+// condição SQL de um grupo, sobre a coluna mime do alias `f`
+export fn kindCond(kind, f = "f") {
+    if kind == "images" { return `${f}.mime LIKE 'image/%'` }
+    if kind == "videos" { return `${f}.mime LIKE 'video/%'` }
+    if kind == "audios" { return `${f}.mime LIKE 'audio/%'` }
+    return `NOT (${f}.mime LIKE 'image/%' OR ${f}.mime LIKE 'video/%' OR ${f}.mime LIKE 'audio/%')`
+}

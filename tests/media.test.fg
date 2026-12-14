@@ -1,0 +1,300 @@
+// Critério da fase 4: Media Library (ficheiros, pastas, variantes de imagem,
+// permissões) e o tipo de campo media.
+import { test, describe, expect, beforeAll, afterAll } from "fogu:test"
+import json from "fogu:json"
+import fs from "fogu:fs"
+import image from "fogu:image"
+import * as apoio from "./apoio.fg"
+import * as server from "../app/server.fg"
+import * as schemas from "../modules/schemas/service.fg"
+import * as content from "../modules/content/service.fg"
+import * as events from "../core/events.fg"
+
+const B = "FOGUCMSLIMITE"
+
+// corpo multipart: fields = [[nome, valor]] e files = [[nome, ficheiro, tipo, bytes]]
+fn multipart(fields, files) {
+    let body = bytes("")
+    for f in fields {
+        body = body.concat(bytes(`--${B}\r\nContent-Disposition: form-data; name="${f[0]}"\r\n\r\n${f[1]}\r\n`))
+    }
+    for f in files {
+        body = body.concat(bytes(`--${B}\r\nContent-Disposition: form-data; name="${f[0]}"; filename="${f[1]}"\r\nContent-Type: ${f[2]}\r\n\r\n`), f[3], bytes("\r\n"))
+    }
+    return body.concat(bytes(`--${B}--\r\n`))
+}
+
+describe("media library", () => {
+    let db = nil
+    let h = nil
+    const dir = fs.tempDir() + "fogucms-test-uploads"
+    const cfg = {
+        adminToken: nil,
+        corsOrigins: [],
+        upload: { provider: "local", dir: dir, maxSize: "1mb", maxBytes: 1048576, s3: nil },
+    }
+    let s = { owner: nil, author: nil, editor: nil, photo: nil, small: nil, folder: nil, sub: nil, doc: nil }
+    let png = nil
+    let jpg = nil
+
+    let call = fn(method, path, body = nil, token = nil) {
+        let headers = { "content-type": "application/json", "user-agent": "testes/1.0" }
+        if token != nil { headers.authorization = "Bearer " + token }
+        const r = h({ method: method, path: path, headers: headers, body: if body == nil { "" } else { json.stringify(body) } })
+        const parsed = if r.body == "" || !(r.headers["content-type"] ?? "").contains("json") { r.body } else { json.parse(r.body)? }
+        return { status: r.status, body: parsed, headers: r.headers }
+    }
+
+    let send = fn(path, fields, files, token = nil) {
+        let headers = { "content-type": "multipart/form-data; boundary=" + B, "user-agent": "testes/1.0" }
+        if token != nil { headers.authorization = "Bearer " + token }
+        const r = h({ method: "POST", path: path, headers: headers, body: multipart(fields, files) })
+        return { status: r.status, body: json.parse(r.body)? }
+    }
+
+    let admin = fn(email, role) {
+        const r = call("POST", "/admin/users", { data: { email: email, firstname: role, password: "segredo-forte-9", role: role } }, s.owner)
+        expect(r.status).toBe(201)
+        return call("POST", "/admin/login", { email: email, password: "segredo-forte-9" }).body.data.token
+    }
+
+    beforeAll(() => {
+        fs.removeAll(dir)
+        db = apoio.freshDb()?
+        let registry = schemas.create(db)
+        registry.reload()?
+        const docs = content.create(db, registry, events.create())
+        h = server.build(cfg, db, registry, docs, { ready: true }).handler()
+        s.owner = call("POST", "/admin/register-admin", { email: "dona@exemplo.pt", password: "segredo-forte-1", firstname: "Dona" }).body.data.token
+        s.author = admin("autor@exemplo.pt", "author")
+        s.editor = admin("editor@exemplo.pt", "editor")
+        let big = image.new(1200, 800, "#f97316")
+        big.circle(600, 400, 200, { fill: "#0f172a" })
+        jpg = big.encode("jpeg")?
+        png = image.new(200, 100, "#2563eb").encode("png")?
+    })
+    afterAll(() => {
+        db.close()
+        fs.removeAll(dir)
+    })
+
+    test("carregar uma imagem gera as variantes e guarda no disco", () => {
+        const r = send("/admin/upload", [["fileInfo", "{\"alternativeText\":\"Um círculo\"}"]], [["files", "Pôr do Sol.JPG", "image/jpeg", jpg]], s.owner)
+        expect(r.status).toBe(201)
+        const f = r.body.data[0]
+        s.photo = f
+        expect(f.name).toBe("Pôr do Sol.jpg")
+        expect(f.mime).toBe("image/jpeg")
+        expect(f.ext).toBe(".jpg")
+        expect(f.width).toBe(1200)
+        expect(f.height).toBe(800)
+        expect(f.alternativeText).toBe("Um círculo")
+        expect(f.hash.starts_with("por-do-sol_")).toBe(true)
+        expect(f.url).toBe(`/uploads/${f.hash}.jpg`)
+        expect(f.provider).toBe("local")
+        expect(f.formats.keys().sort()).toEqual(["large", "medium", "small", "thumbnail"])
+        expect(f.formats.thumbnail.width <= 245 && f.formats.thumbnail.height <= 156).toBe(true)
+        expect(f.formats.small.width).toBe(500)
+        expect(fs.exists(`${dir}/${f.hash}.jpg`)).toBe(true)
+        expect(fs.exists(`${dir}/thumbnail_${f.hash}.jpg`)).toBe(true)
+    })
+
+    test("os ficheiros servem-se em /uploads com CSP sandbox", () => {
+        const r = call("GET", s.photo.url)
+        expect(r.status).toBe(200)
+        // (o tipo do conteúdo é posto pelo servidor ao enviar o ficheiro)
+        expect(r.headers["x-content-type-options"]).toBe("nosniff")
+        expect(r.headers["content-security-policy"].contains("sandbox")).toBe(true)
+        expect(call("GET", "/uploads/nao-existe.png").status).toBe(404)
+        expect(call("GET", "/uploads/..%2Fapoio.fg").status >= 400).toBe(true)
+    })
+
+    test("o tipo vem dos bytes, não do que o cliente diz", () => {
+        const r = send("/admin/upload", [], [["files", "falso.png", "image/png", bytes("<html><script>alert(1)</script></html>")], ["files", "pequena.gif", "image/gif", png]], s.owner)
+        expect(r.status).toBe(201)
+        const fake = r.body.data[0]
+        expect(fake.mime).toBe("application/octet-stream")
+        expect(fake.width).toBe(nil)
+        const small = r.body.data[1]
+        s.small = small
+        // era um PNG com o nome errado
+        expect(small.mime).toBe("image/png")
+        expect(small.ext).toBe(".png")
+        expect(small.formats).toBe(nil)
+        expect(small.width).toBe(200)
+        expect(call("DELETE", `/admin/upload/files/${fake.id}`, nil, s.owner).status).toBe(200)
+    })
+
+    test("limite de tamanho e pedidos sem ficheiros", () => {
+        let huge = bytes("x".repeat(1100000))
+        expect(send("/admin/upload", [], [["files", "grande.bin", "application/octet-stream", huge]], s.owner).status).toBe(400)
+        expect(send("/admin/upload", [["folder", ""]], [], s.owner).status).toBe(400)
+    })
+
+    test("pastas: criar, nomes únicos, subpastas, caminho e mover sem ciclos", () => {
+        const a = call("POST", "/admin/upload/folders", { data: { name: "Campanhas" } }, s.owner)
+        expect(a.status).toBe(201)
+        s.folder = a.body.data
+        expect(call("POST", "/admin/upload/folders", { data: { name: "campanhas" } }, s.owner).status).toBe(400)
+        const b = call("POST", "/admin/upload/folders", { data: { name: "Verão", parent: s.folder.id } }, s.owner)
+        expect(b.status).toBe(201)
+        s.sub = b.body.data
+        expect(s.sub.path.map((p) => p.name)).toEqual(["Campanhas", "Verão"])
+        // uma pasta não vai para dentro de si mesma
+        expect(call("PUT", `/admin/upload/folders/${s.folder.id}`, { data: { parent: s.sub.id } }, s.owner).status).toBe(400)
+        const root = call("GET", "/admin/upload/folders", nil, s.owner)
+        expect(root.body.data.map((f) => f.name)).toEqual(["Campanhas"])
+        expect(root.body.data[0].folderCount).toBe(1)
+        expect(len(call("GET", "/admin/upload/folder-tree", nil, s.owner).body.data)).toBe(2)
+    })
+
+    test("listar, pesquisar, filtrar por tipo e mover ficheiros", () => {
+        const moved = call("POST", "/admin/upload/actions/bulk-move", { files: [s.small.id], destination: s.sub.id }, s.owner)
+        expect(moved.status).toBe(200)
+        const inSub = call("GET", `/admin/upload/files?folder=${s.sub.id}`, nil, s.owner)
+        expect(inSub.body.data.map((f) => f.id)).toEqual([s.small.id])
+        expect(inSub.body.data[0].folder.name).toBe("Verão")
+        const atRoot = call("GET", "/admin/upload/files?folder=root", nil, s.owner)
+        expect(atRoot.body.data.map((f) => f.id)).toEqual([s.photo.id])
+        expect(call("GET", "/admin/upload/files?q=sol", nil, s.owner).body.data.map((f) => f.id)).toEqual([s.photo.id])
+        expect(call("GET", "/admin/upload/files?type=videos", nil, s.owner).body.meta.pagination.total).toBe(0)
+        expect(call("GET", "/admin/upload/files?sort=name:asc", nil, s.owner).body.data.map((f) => f.name)).toEqual(["pequena.gif", "Pôr do Sol.jpg"])
+        const st = call("GET", "/admin/upload/stats", nil, s.owner).body.data
+        expect(st.files).toBe(2)
+        expect(st.images).toBe(2)
+        expect(st.folders).toBe(2)
+    })
+
+    test("alterar nome, texto alternativo e legenda", () => {
+        const r = call("PUT", `/admin/upload/files/${s.photo.id}`, { data: { name: "Pôr do sol na praia.jpg", caption: "Algarve" } }, s.owner)
+        expect(r.status).toBe(200)
+        expect(r.body.data.name).toBe("Pôr do sol na praia.jpg")
+        expect(r.body.data.caption).toBe("Algarve")
+        expect(r.body.data.alternativeText).toBe("Um círculo")
+        expect(call("PUT", `/admin/upload/files/${s.photo.id}`, { data: { name: "" } }, s.owner).status).toBe(400)
+        expect(call("PUT", "/admin/upload/files/999999", { data: { caption: "x" } }, s.owner).status).toBe(404)
+    })
+
+    test("campo media: definição, gravar, tipos permitidos, populate e uso", () => {
+        const def = {
+            kind: "collectionType", singularName: "page", pluralName: "pages", displayName: "Page",
+            draftAndPublish: true,
+            attributes: [
+                { name: "title", type: "string", required: true },
+                { name: "cover", type: "media", allowedTypes: ["images"], required: true },
+                { name: "gallery", type: "media", multiple: true },
+            ],
+        }
+        let bad = def.clone()
+        bad.attributes = [{ name: "x", type: "media", allowedTypes: ["pdfs"] }]
+        expect(call("POST", "/admin/content-types", { data: bad }, s.owner).status).toBe(400)
+        expect(call("POST", "/admin/content-types", { data: def }, s.owner).status).toBe(201)
+
+        // um ficheiro que não é imagem não serve para cover
+        const txt = send("/admin/upload", [], [["files", "notas.txt", "text/plain", bytes("olá")]], s.owner).body.data[0]
+        expect(txt.mime).toBe("text/plain")
+        expect(call("POST", "/admin/content-manager/api::page.page", { data: { title: "A", cover: txt.id } }, s.owner).status).toBe(400)
+        expect(call("POST", "/admin/content-manager/api::page.page", { data: { title: "A", cover: [s.photo.id, s.small.id] } }, s.owner).status).toBe(400)
+        expect(call("POST", "/admin/content-manager/api::page.page", { data: { title: "A", cover: 999999 } }, s.owner).status).toBe(400)
+
+        // obrigatório só ao publicar
+        const draft = call("POST", "/admin/content-manager/api::page.page", { data: { title: "Início", gallery: [s.small.id, txt.id] } }, s.owner)
+        expect(draft.status).toBe(201)
+        s.doc = draft.body.data.documentId
+        expect(draft.body.data.cover).toBe(nil)
+        expect(draft.body.data.gallery.map((f) => f.id)).toEqual([s.small.id, txt.id])
+        expect(call("POST", `/admin/content-manager/api::page.page/${s.doc}/actions/publish`, nil, s.owner).status).toBe(400)
+        expect(call("PUT", `/admin/content-manager/api::page.page/${s.doc}`, { data: { cover: { id: s.photo.id } } }, s.owner).status).toBe(200)
+        const pub = call("POST", `/admin/content-manager/api::page.page/${s.doc}/actions/publish`, nil, s.owner)
+        expect(pub.status).toBe(200)
+
+        // API pública com populate (o papel public tem de poder ler)
+        const roles = call("GET", "/admin/end-user-roles", nil, s.owner).body.data
+        const pubRole = roles.filter((r) => r.type == "public")[0]
+        expect(call("PUT", `/admin/end-user-roles/${pubRole.id}`, { data: { permissions: ["api::page.page.find", "plugin::upload.find"] } }, s.owner).status).toBe(200)
+        const list = call("GET", "/api/pages?populate=*")
+        expect(list.status).toBe(200)
+        const e = list.body.data[0]
+        expect(e.cover.url).toBe(s.photo.url)
+        expect(e.cover.formats.thumbnail != nil).toBe(true)
+        expect(e.gallery.map((f) => f.name)).toEqual(["pequena.gif", "notas.txt"])
+        // sem populate, os campos media não aparecem
+        expect(call("GET", "/api/pages").body.data[0].has("cover")).toBe(false)
+        expect(call("GET", "/api/pages?filters[cover][$null]=true").status).toBe(400)
+
+        // onde o ficheiro é usado (rascunho e publicado)
+        const used = call("GET", `/admin/upload/files/${s.photo.id}`, nil, s.owner).body.data.usage
+        expect(len(used)).toBe(2)
+        expect(used[0].uid).toBe("api::page.page")
+        expect(used[0].field).toBe("cover")
+    })
+
+    test("API pública /api/upload: permissões do papel", () => {
+        const files = call("GET", "/api/upload/files")
+        expect(files.status).toBe(200)
+        expect(len(files.body) >= 3).toBe(true)
+        expect(files.body[0].has("createdBy")).toBe(false)
+        expect(call("GET", `/api/upload/files/${s.photo.id}`).status).toBe(403)
+        expect(send("/api/upload", [], [["files", "a.png", "image/png", png]]).status).toBe(403)
+        expect(call("DELETE", `/api/upload/files/${s.photo.id}`).status).toBe(403)
+    })
+
+    test("autor: carrega e vê tudo, mas só altera e apaga o que é seu", () => {
+        const mine = send("/admin/upload", [["folder", str(s.folder.id)]], [["files", "do-autor.png", "image/png", png]], s.author)
+        expect(mine.status).toBe(201)
+        const id = mine.body.data[0].id
+        expect(mine.body.data[0].folder.id).toBe(s.folder.id)
+        expect(call("GET", "/admin/upload/files", nil, s.author).body.meta.pagination.total >= 4).toBe(true)
+        expect(call("PUT", `/admin/upload/files/${s.photo.id}`, { data: { caption: "x" } }, s.author).status).toBe(403)
+        expect(call("DELETE", `/admin/upload/files/${s.photo.id}`, nil, s.author).status).toBe(403)
+        expect(call("PUT", `/admin/upload/files/${id}`, { data: { caption: "meu" } }, s.author).status).toBe(200)
+        // a pasta tem ficheiros de outros: não a pode apagar
+        expect(call("DELETE", `/admin/upload/folders/${s.folder.id}`, nil, s.author).status).toBe(403)
+        expect(call("POST", "/admin/upload/actions/bulk-delete", { files: [id] }, s.author).status).toBe(200)
+        // um papel sem permissões da Media Library não vê nada
+        const none = call("POST", "/admin/roles", { data: { name: "Sem media", permissions: [{ action: "read", subject: "*" }] } }, s.owner)
+        expect(none.status).toBe(201)
+        expect(none.body.data.code).toBe("sem-media")
+        const t = admin("sem@exemplo.pt", "sem-media")
+        expect(call("GET", "/admin/upload/files", nil, t).status).toBe(403)
+        // e não se dão permissões inválidas à Media Library
+        expect(call("PUT", "/admin/roles/sem-media", { data: { permissions: [{ action: "publish", subject: "plugin::upload" }] } }, s.owner).status).toBe(400)
+        expect(call("PUT", "/admin/roles/sem-media", { data: { permissions: [{ action: "read", subject: "plugin::upload", fields: ["name"] }] } }, s.owner).status).toBe(400)
+    })
+
+    test("apagar uma pasta apaga o conteúdo e os ficheiros do disco", () => {
+        const before = call("GET", `/admin/upload/files/${s.small.id}`, nil, s.owner).body.data
+        expect(before.folderPath.map((p) => p.name)).toEqual(["Campanhas", "Verão"])
+        const r = call("DELETE", `/admin/upload/folders/${s.folder.id}`, nil, s.editor)
+        expect(r.status).toBe(200)
+        expect(r.body.data.files).toBe(1)
+        expect(r.body.data.folders).toBe(1)
+        expect(call("GET", `/admin/upload/files/${s.small.id}`, nil, s.owner).status).toBe(404)
+        expect(fs.exists(`${dir}/${s.small.hash}.png`)).toBe(false)
+        expect(len(call("GET", "/admin/upload/folder-tree", nil, s.owner).body.data)).toBe(0)
+        // a galeria perdeu o ficheiro apagado
+        const e = call("GET", `/admin/content-manager/api::page.page/${s.doc}?populate=*`, nil, s.owner).body.data
+        expect(e.gallery.map((f) => f.name)).toEqual(["notas.txt"])
+    })
+
+    test("mudar o modelo: um campo media novo, removido, e rascunhos ao activar draftAndPublish", () => {
+        const tag = {
+            kind: "collectionType", singularName: "badge", pluralName: "badges", displayName: "Badge",
+            draftAndPublish: false,
+            attributes: [{ name: "label", type: "string" }, { name: "icon", type: "media" }],
+        }
+        expect(call("POST", "/admin/content-types", { data: tag }, s.owner).status).toBe(201)
+        const c = call("POST", "/admin/content-manager/api::badge.badge", { data: { label: "Ouro", icon: s.photo.id } }, s.owner)
+        expect(c.status).toBe(201)
+        const id = c.body.data.documentId
+        let next = tag.clone()
+        next.draftAndPublish = true
+        expect(call("PUT", "/admin/content-types/api::badge.badge?force=true", { data: next }, s.owner).status).toBe(200)
+        const draft = call("GET", `/admin/content-manager/api::badge.badge/${id}?populate=*`, nil, s.owner).body.data
+        expect(draft.icon.id).toBe(s.photo.id)
+        let removed = next.clone()
+        removed.attributes = [{ name: "label", type: "string" }]
+        expect(call("PUT", "/admin/content-types/api::badge.badge?force=true", { data: removed }, s.owner).status).toBe(200)
+        expect(call("DELETE", "/admin/content-types/api::badge.badge?force=true", nil, s.owner).status).toBe(200)
+    })
+})

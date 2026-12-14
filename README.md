@@ -4,11 +4,12 @@ CMS headless escrito em [Fogu](https://fogulang.microaitec.com/), inspirado no S
 modelos de conteúdo definidos em tempo de execução, API REST gerada automaticamente,
 Draft & Publish e um painel de administração em React.
 
-> **Estado:** fase 3. Funciona: Content-Type Builder, Content Manager,
+> **Estado:** fase 4. Funciona: Content-Type Builder, Content Manager,
 > API REST com filtros, ordenação, paginação e `populate`, relações, Draft & Publish,
 > administradores com sessões, papéis e permissões (por modelo, por campo e "só os
-> próprios"), utilizadores da API com registo, login e papéis, e definições do projecto.
-> Ainda não há media, i18n, webhooks, GraphQL nem plugins (ver [Roadmap](#roadmap)).
+> próprios"), utilizadores da API com registo, login e papéis, definições do projecto, e
+> Media Library (pastas, upload para disco ou S3, variantes de imagem, campos `media`).
+> Ainda não há i18n, componentes, webhooks, GraphQL nem plugins (ver [Roadmap](#roadmap)).
 
 ## Requisitos
 
@@ -125,6 +126,26 @@ um modelo relacionado que o papel não pode ler aparece só com `id` e `document
   `?status=published` publica logo.
 - Os campos `private` e `password` nunca saem na API pública.
 
+### Media Library: `/api/upload`
+
+Como no Strapi (as respostas não vêm dentro de `data`). Acções dos papéis da API:
+`plugin::upload.find`, `findOne`, `create` e `delete`.
+
+| Método | Caminho | |
+|---|---|---|
+| POST | `/api/upload` | multipart: `files` (um ou vários) e `fileInfo` (JSON `{ name, alternativeText, caption }`, um por ficheiro) → lista de ficheiros |
+| GET | `/api/upload/files` | lista (`pagination[page|pageSize]`, `sort`) |
+| GET / DELETE | `/api/upload/files/:id` | um ficheiro |
+
+Um ficheiro é `{ id, documentId, name, alternativeText, caption, width, height, formats,
+hash, ext, mime, size, url, provider, … }`, com `size` em KB. Das imagens JPEG, PNG e WebP
+geram-se as variantes `thumbnail` (cabe em 245×156) e `small`, `medium` e `large` (500, 750
+e 1000 px de largura) quando o original é maior.
+
+Os campos `media` de um modelo (`{ type: "media", multiple, allowedTypes: ["images",
+"videos", "audios", "files"] }`) escrevem-se com ids de ficheiros (`cover: 12`,
+`gallery: [12, 15]`) e só aparecem nas respostas com `populate`.
+
 ### Utilizadores da API: `/api/auth`, `/api/users`
 
 Como no Users & Permissions do Strapi (as respostas não vêm dentro de `data`):
@@ -194,6 +215,24 @@ Papéis de origem: **super-admin** (tudo; não guarda permissões nem se altera)
 publica). O Content-Type Builder, os administradores, os papéis e os utilizadores da API são
 só para super-admins. Um papel com administradores não se apaga.
 
+**Media Library** (sujeito `plugin::upload` nas permissões)
+
+| Método | Caminho | |
+|---|---|---|
+| GET | `/admin/upload/files` | `page`, `pageSize`, `q`, `folder` (id ou `root`; sem ele, todas), `type`, `sort` |
+| GET / PUT / DELETE | `/admin/upload/files/:id` | ver (com o caminho da pasta e onde é usado), alterar (`name`, `alternativeText`, `caption`, `folder`) ou apagar |
+| POST | `/admin/upload` | multipart: `files`, `folder`, `fileInfo` |
+| POST | `/admin/upload/actions/bulk-delete` | `{ files, folders }`: as pastas com todo o conteúdo |
+| POST | `/admin/upload/actions/bulk-move` | `{ files, folders, destination }` |
+| GET / POST | `/admin/upload/folders` | subpastas (`parent`) e criar `{ name, parent }` |
+| GET / PUT / DELETE | `/admin/upload/folders/:id` | ver (com `path`), renomear ou mover, apagar com o conteúdo |
+| GET | `/admin/upload/folder-tree`, `/admin/upload/stats` | todas as pastas; espaço e contagens |
+
+As acções são `read`, `create`, `update` e `delete`; `*` não cobre a Media Library. Por
+omissão, editor tem tudo e author vê tudo, carrega, e altera e apaga só o que carregou.
+Os nomes das pastas são únicos dentro da mesma pasta, e uma pasta não pode ir para dentro
+de si mesma.
+
 **Utilizadores da API** (super-admin)
 
 | Método | Caminho | |
@@ -234,6 +273,13 @@ Authenticated. Apagar um modelo apaga as permissões (de administradores e da AP
   - o lado inverso declara-se com `mappedBy`.
 - `required` só se verifica ao publicar, como no Strapi: um rascunho pode estar incompleto.
 - As alterações de modelos são transaccionais e ficam no histórico (`fogucms_content_type_history`).
+- Ficheiros em `fogucms_files` e pastas em `fogucms_folders`; um campo `media` guarda as
+  ligações numa tabela `med_*` (`entry_id`, `file_id`, `position`). Apagar um ficheiro tira-o
+  dos conteúdos onde estava.
+- No disco local, os ficheiros ficam em `FOGUCMS_UPLOAD_DIR` e servem-se em
+  `/uploads/<hash><ext>` com `Content-Security-Policy: sandbox` e `nosniff`: um SVG ou HTML
+  carregado nunca corre como página do CMS. O tipo das imagens lê-se dos bytes, não do que o
+  cliente diz. Com `FOGUCMS_UPLOAD_PROVIDER=s3`, vão para um bucket S3 (AWS, MinIO, R2…).
 
 ## Estrutura
 
@@ -245,6 +291,7 @@ modules/
   content/    consultas, validação e serviço de documentos
   admin/      administradores, sessões, papéis, permissões e definições
   users/      utilizadores da API e os seus papéis
+  media/      ficheiros, pastas, variantes de imagem e armazenamento (disco ou S3)
 api/          REST pública e API de administração
 migrations/   SQL do sistema
 tests/        testes (PostgreSQL real)
@@ -255,7 +302,7 @@ admin/        painel: React + TanStack Router (rotas em src/routes) + HeroUI v3 
 
 ```sh
 export FOGUCMS_TEST_DATABASE_URL=postgres://postgres:lab@127.0.0.1:5432/fogucms_test
-fogu test tests --timeout 60s      # 74 testes
+fogu test tests --timeout 60s      # 86 testes
 FOGU_ENGINE=vm fogu test tests      # também noutro motor
 fogu check app core modules api tests
 
@@ -278,7 +325,11 @@ O código contorna problemas conhecidos desta versão do runtime:
   - não há quoting de identificadores, por isso `core/ident.fg` só aceita nomes `[a-z0-9_]` e põe-nos entre aspas;
   - os erros não trazem SQLSTATE (ver Requisitos).
 - **Cooperativo:** trabalho pesado de CPU num pedido atrasa todos os outros. As listagens têm
-  limites (100 por página, 500 valores em `$in`, profundidade 5 em `populate`).
+  limites (100 por página, 500 valores em `$in`, profundidade 5 em `populate`). Gerar as
+  variantes de uma imagem grande também conta: acima de 50 megapíxeis ou 40 MB, a imagem é
+  guardada sem variantes.
+- **Corpos grandes:** acima de 1 MB, o corpo do pedido vai para disco, e o limite passa a ser o
+  de `FOGUCMS_UPLOAD_MAX_SIZE` (também para JSON: o Fogu não aplica `maxBody` a corpos em disco).
 
 ## Roadmap
 
@@ -288,7 +339,7 @@ O código contorna problemas conhecidos desta versão do runtime:
 | 1 | Núcleo, modelos, REST, Draft & Publish, painel | **feita** |
 | 2 | Administradores, sessões, settings | **feita** |
 | 3 | Utilizadores finais, RBAC, permissões por campo | **feita** |
-| 4 | Media Library (upload para disco/S3, miniaturas) | |
+| 4 | Media Library (upload para disco/S3, miniaturas) | **feita** |
 | 5 | i18n, componentes, dynamic zones, webhooks, releases | |
 | 6 | Plugins, GraphQL | |
 | 7 | Produção: observabilidade, backups, desempenho | |

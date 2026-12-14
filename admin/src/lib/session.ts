@@ -1,4 +1,4 @@
-import type { AdminAction, AdminUser, MyPermissions, Permission, Role } from "./types";
+import { UPLOAD_SUBJECT, type AdminAction, type AdminUser, type MyPermissions, type Permission, type Role } from "./types";
 
 // papéis de origem; os papéis criados em Definições → Papéis usam CUSTOM_ROLE
 export const ROLE_META: Record<string, { label: string; description: string; tone: string }> = {
@@ -44,7 +44,8 @@ export function can(perms: MyPermissions | null | undefined, action: AdminAction
   for (const p of perms.permissions) {
     if (p.action !== action) continue;
     if (p.subject === uid) return { fields: p.fields, ownOnly: p.ownOnly };
-    if (p.subject === "*") wildcard = p;
+    // a Media Library tem um sujeito próprio, que "*" não cobre
+    if (p.subject === "*" && uid !== UPLOAD_SUBJECT) wildcard = p;
   }
   return wildcard ? { fields: wildcard.fields, ownOnly: wildcard.ownOnly } : null;
 }

@@ -15,6 +15,7 @@ import { Route as RegisterRouteImport } from './routes/register'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
 import { Route as AppContentManagerRouteImport } from './routes/_app/content-manager'
 import { Route as AppContentTypesRouteImport } from './routes/_app/content-types'
+import { Route as AppMediaRouteImport } from './routes/_app/media'
 import { Route as AppSettingsRouteImport } from './routes/_app/settings'
 import { Route as AppContentManagerIndexRouteImport } from './routes/_app/content-manager/index'
 import { Route as AppContentTypesIndexRouteImport } from './routes/_app/content-types/index'
@@ -58,6 +59,11 @@ const AppContentManagerRoute = AppContentManagerRouteImport.update({
 const AppContentTypesRoute = AppContentTypesRouteImport.update({
   id: '/content-types',
   path: '/content-types',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppMediaRoute = AppMediaRouteImport.update({
+  id: '/media',
+  path: '/media',
   getParentRoute: () => AppRoute,
 } as any)
 const AppSettingsRoute = AppSettingsRouteImport.update({
@@ -145,6 +151,7 @@ export interface FileRoutesByFullPath {
   '/register': typeof RegisterRoute
   '/content-manager': typeof AppContentManagerRouteWithChildren
   '/content-types': typeof AppContentTypesRouteWithChildren
+  '/media': typeof AppMediaRoute
   '/settings': typeof AppSettingsRouteWithChildren
   '/content-types/$uid': typeof AppContentTypesUidRoute
   '/settings/end-users': typeof AppSettingsEndUsersRoute
@@ -164,6 +171,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/login': typeof LoginRoute
   '/register': typeof RegisterRoute
+  '/media': typeof AppMediaRoute
   '/': typeof AppIndexRoute
   '/content-types/$uid': typeof AppContentTypesUidRoute
   '/settings/end-users': typeof AppSettingsEndUsersRoute
@@ -187,6 +195,7 @@ export interface FileRoutesById {
   '/register': typeof RegisterRoute
   '/_app/content-manager': typeof AppContentManagerRouteWithChildren
   '/_app/content-types': typeof AppContentTypesRouteWithChildren
+  '/_app/media': typeof AppMediaRoute
   '/_app/settings': typeof AppSettingsRouteWithChildren
   '/_app/': typeof AppIndexRoute
   '/_app/content-types/$uid': typeof AppContentTypesUidRoute
@@ -212,6 +221,7 @@ export interface FileRouteTypes {
     | '/register'
     | '/content-manager'
     | '/content-types'
+    | '/media'
     | '/settings'
     | '/content-types/$uid'
     | '/settings/end-users'
@@ -231,6 +241,7 @@ export interface FileRouteTypes {
   to:
     | '/login'
     | '/register'
+    | '/media'
     | '/'
     | '/content-types/$uid'
     | '/settings/end-users'
@@ -253,6 +264,7 @@ export interface FileRouteTypes {
     | '/register'
     | '/_app/content-manager'
     | '/_app/content-types'
+    | '/_app/media'
     | '/_app/settings'
     | '/_app/'
     | '/_app/content-types/$uid'
@@ -319,6 +331,13 @@ declare module '@tanstack/react-router' {
       path: '/content-types'
       fullPath: '/content-types'
       preLoaderRoute: typeof AppContentTypesRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/media': {
+      id: '/_app/media'
+      path: '/media'
+      fullPath: '/media'
+      preLoaderRoute: typeof AppMediaRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/settings': {
@@ -489,6 +508,7 @@ const AppSettingsRouteWithChildren = AppSettingsRoute._addFileChildren(
 interface AppRouteChildren {
   AppContentManagerRoute: typeof AppContentManagerRouteWithChildren
   AppContentTypesRoute: typeof AppContentTypesRouteWithChildren
+  AppMediaRoute: typeof AppMediaRoute
   AppSettingsRoute: typeof AppSettingsRouteWithChildren
   AppIndexRoute: typeof AppIndexRoute
 }
@@ -496,6 +516,7 @@ interface AppRouteChildren {
 const AppRouteChildren: AppRouteChildren = {
   AppContentManagerRoute: AppContentManagerRouteWithChildren,
   AppContentTypesRoute: AppContentTypesRouteWithChildren,
+  AppMediaRoute: AppMediaRoute,
   AppSettingsRoute: AppSettingsRouteWithChildren,
   AppIndexRoute: AppIndexRoute,
 }

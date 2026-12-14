@@ -19,6 +19,7 @@ import * as errors from "../../core/errors.fg"
 import { q } from "../../core/ident.fg"
 import * as query from "./query.fg"
 import * as validate from "./validate.fg"
+import * as media from "../media/model.fg"
 
 const MAX_POPULATE_DEPTH = 5
 
@@ -45,7 +46,7 @@ fn columnsOf(schema, alias) {
 fn toEntry(schema, row, ctx, fields, allow = nil) {
     let e = { id: row.id, documentId: row.document_id }
     for a in schema.attributes {
-        if a.type == "relation" || a.type == "password" { continue }
+        if a.type == "relation" || a.type == "media" || a.type == "password" { continue }
         if a.private && !ctx.admin { continue }
         if fields != nil && !fields.has(a.name) { continue }
         if allow != nil && !allow.contains(a.name) { continue }
@@ -98,6 +99,21 @@ export fn create(db, schemas, bus) {
         if depth > MAX_POPULATE_DEPTH { return nil, errors.badRequest("populate: demasiado fundo") }
         for name, sub in pop {
             const a = schema.byName[name]
+            if a.media != nil {
+                // ficheiros: sem filtros nem populate aninhado
+                const files = db.query(`SELECT ${media.columns("f")}, j.entry_id AS __owner FROM ${q(a.media.joinTable)} j JOIN fogucms_files f ON f.id = j.file_id WHERE j.entry_id = ANY($1) ORDER BY j.entry_id, j.position`, [rows.map((x) => x.id)])?
+                let byEntry = {}
+                for f in files {
+                    const k = str(f.__owner)
+                    if !byEntry.has(k) { byEntry[k] = [] }
+                    byEntry[k].push(media.toFile(f))
+                }
+                for i, row in rows {
+                    const list = byEntry[str(row.id)] ?? []
+                    entries[i][name] = if a.media.multiple { list } else if len(list) > 0 { list[0] } else { nil }
+                }
+                continue
+            }
             const r = a.relation
             const target = schemas.get(r.target)
             const subFields = query.fields(target, sub.fields, ctx.admin)?
@@ -259,6 +275,50 @@ export fn create(db, schemas, bus) {
         return nil
     }
 
+    // os ficheiros existem e são de um tipo que o campo aceita?
+    let checkMedia = fn(schema, fileLists) {
+        let problems = []
+        for name, ids in fileLists {
+            if len(ids) == 0 { continue }
+            const a = schema.byName[name]
+            const rows = db.query("SELECT id, mime FROM fogucms_files WHERE id = ANY($1)", [ids])?
+            let mimes = {}
+            for r in rows { mimes[str(r.id)] = r.mime }
+            for id in ids {
+                const mime = mimes[str(id)]
+                if mime == nil {
+                    problems.push({ path: [name], message: `ficheiro não encontrado: ${id}` })
+                } else if !a.media.allowedTypes.contains(media.kindOf(mime)) {
+                    problems.push({ path: [name], message: `tipo de ficheiro não permitido (${mime}): aceita ${a.media.allowedTypes.join(", ")}` })
+                }
+            }
+        }
+        if len(problems) > 0 { return errors.validation("há ficheiros que não servem", problems) }
+        return nil
+    }
+
+    let writeMedia = fn(schema, rowId, fileLists) {
+        for name, ids in fileLists {
+            const j = q(schema.byName[name].media.joinTable)
+            db.run(`DELETE FROM ${j} WHERE entry_id = $1`, [rowId])?
+            for i, id in ids {
+                db.run(`INSERT INTO ${j} (entry_id, file_id, position) VALUES ($1, $2, $3)`, [rowId, id, i])?
+            }
+        }
+        return nil, nil
+    }
+
+    // campos obrigatórios em falta numa linha, incluindo campos media sem ficheiros
+    let missingOf = fn(schema, row) {
+        let missing = validate.required(schema, row)
+        for a in schema.attributes {
+            if a.media == nil || !a.required { continue }
+            const r = db.one(`SELECT EXISTS (SELECT 1 FROM ${q(a.media.joinTable)} WHERE entry_id = $1) AS v`, [row.id])?
+            if !r.v { missing.push({ path: [a.name], message: "obrigatório" }) }
+        }
+        return missing, nil
+    }
+
     let hashPasswords = fn(schema, values) {
         for a in schema.attributes {
             if a.type == "password" && values[a.name] != nil {
@@ -311,7 +371,7 @@ export fn create(db, schemas, bus) {
         return { cols: cols, vals: vals }
     }
 
-    let insertRow = fn(schema, documentId, values, relations, published) {
+    let insertRow = fn(schema, documentId, values, relations, published, fileLists = {}) {
         const asg = assignments(schema, values, relations)
         let cols = ["document_id"]
         let marks = ["$1"]
@@ -324,10 +384,11 @@ export fn create(db, schemas, bus) {
         const pub = if published { "now()" } else { "NULL" }
         const r = db.one(`INSERT INTO ${q(schema.table)} (${cols.map((c) => q(c)).join(", ")}, published_at) VALUES (${marks.join(", ")}, ${pub}) RETURNING id`, params)?
         writeJoins(schema, r.id, relations)?
+        writeMedia(schema, r.id, fileLists)?
         return r.id, nil
     }
 
-    let updateRow = fn(schema, rowId, values, relations) {
+    let updateRow = fn(schema, rowId, values, relations, fileLists = {}) {
         const asg = assignments(schema, values, relations)
         let sets = ["updated_at = now()"]
         let params = [rowId]
@@ -337,6 +398,7 @@ export fn create(db, schemas, bus) {
         }
         db.run(`UPDATE ${q(schema.table)} SET ${sets.join(", ")} WHERE id = $1`, params)?
         writeJoins(schema, rowId, relations)?
+        writeMedia(schema, rowId, fileLists)?
         return nil, nil
     }
 
@@ -348,6 +410,11 @@ export fn create(db, schemas, bus) {
         const pub = if published { "now()" } else { "NULL" }
         const r = db.one(`INSERT INTO ${q(schema.table)} (${list}, published_at) SELECT ${list}, ${pub} FROM ${q(schema.table)} WHERE id = $1 RETURNING id`, [fromId])?
         for a in schema.attributes {
+            if a.media != nil {
+                const m = q(a.media.joinTable)
+                db.run(`INSERT INTO ${m} (entry_id, file_id, position) SELECT $1, file_id, position FROM ${m} WHERE entry_id = $2`, [r.id, fromId])?
+                continue
+            }
             if a.relation == nil || a.relation.joinTable == nil { continue }
             const j = q(a.relation.joinTable)
             db.run(`INSERT INTO ${j} (entry_id, target_document_id, position) SELECT $1, target_document_id, position FROM ${j} WHERE entry_id = $2`, [r.id, fromId])?
@@ -371,7 +438,7 @@ export fn create(db, schemas, bus) {
     let publishInTx = fn(schema, documentId) {
         const draft = rowOf(schema, documentId, false)?
         if draft == nil { return nil, errors.notFound("o documento não tem rascunho") }
-        const missing = validate.required(schema, draft)
+        const missing = missingOf(schema, draft)?
         if len(missing) > 0 { return nil, errors.validation("faltam campos obrigatórios para publicar", missing) }
         db.run(`DELETE FROM ${q(schema.table)} WHERE document_id = $1 AND published_at IS NOT NULL`, [documentId])?
         copyRow(schema, draft.id, true)?
@@ -395,12 +462,12 @@ export fn create(db, schemas, bus) {
         const documentId = crypto.uuidv7()
         const [_v, e] = dbx.tx(db, fn() {
             db.run("INSERT INTO fogucms_documents (document_id, uid, created_by_id, updated_by_id) VALUES ($1, $2, $3, $3)", [documentId, schema.uid, opts.actorId])?
-            const bad = checkTargets(schema, input.relations)
+            const bad = checkTargets(schema, input.relations) ?? checkMedia(schema, input.media)
             if bad != nil { return nil, bad }
-            const id = insertRow(schema, documentId, input.values, input.relations, !schema.draftAndPublish)?
+            const id = insertRow(schema, documentId, input.values, input.relations, !schema.draftAndPublish, input.media)?
             if !schema.draftAndPublish {
                 const row = db.one(`SELECT ${columnsOf(schema, "r")} FROM ${q(schema.table)} r WHERE r.id = $1`, [id])?
-                const missing = validate.required(schema, row)
+                const missing = missingOf(schema, row)?
                 if len(missing) > 0 { return nil, errors.validation("faltam campos obrigatórios", missing) }
             } else if opts.publish == true {
                 publishInTx(schema, documentId)?
@@ -419,15 +486,15 @@ export fn create(db, schemas, bus) {
             lock(schema, documentId)?
             const row = rowOf(schema, documentId, !schema.draftAndPublish)?
             if row == nil { return nil, errors.notFound("documento não encontrado") }
-            const bad = checkTargets(schema, input.relations)
+            const bad = checkTargets(schema, input.relations) ?? checkMedia(schema, input.media)
             if bad != nil { return nil, bad }
-            updateRow(schema, row.id, input.values, input.relations)?
+            updateRow(schema, row.id, input.values, input.relations, input.media)?
             if opts.actorId != nil {
                 db.run("UPDATE fogucms_documents SET updated_by_id = $2 WHERE document_id = $1", [documentId, opts.actorId])?
             }
             if !schema.draftAndPublish {
                 const fresh = db.one(`SELECT ${columnsOf(schema, "r")} FROM ${q(schema.table)} r WHERE r.id = $1`, [row.id])?
-                const missing = validate.required(schema, fresh)
+                const missing = missingOf(schema, fresh)?
                 if len(missing) > 0 { return nil, errors.validation("faltam campos obrigatórios", missing) }
             } else if opts.publish == true {
                 publishInTx(schema, documentId)?

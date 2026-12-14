@@ -20,12 +20,13 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { api, setToken } from "../lib/api";
-import { fullName, isSuperAdmin, roleMeta } from "../lib/session";
+import { can, fullName, isSuperAdmin, roleMeta } from "../lib/session";
+import { UPLOAD_SUBJECT } from "../lib/types";
 import { applyTheme, currentTheme, type Theme } from "../lib/theme";
 import { Logo } from "./ui";
 import { UserAvatar } from "./ui-account";
 
-type To = "/" | "/content-manager" | "/content-types" | "/settings" | "/settings/end-users" | "/settings/roles";
+type To = "/" | "/content-manager" | "/media" | "/content-types" | "/settings" | "/settings/end-users" | "/settings/roles";
 
 interface NavItem {
   to?: To;
@@ -33,6 +34,8 @@ interface NavItem {
   icon: LucideIcon;
   phase?: number;
   superAdmin?: boolean;
+  // só com permissão de leitura da Media Library
+  media?: boolean;
   // caminhos que contam como esta secção (por omissão, `to` e o que está abaixo)
   match?: (path: string) => boolean;
 }
@@ -46,7 +49,7 @@ const GROUPS: { title: string; items: NavItem[] }[] = [
     items: [
       { to: "/", label: "Visão geral", icon: LayoutDashboard },
       { to: "/content-manager", label: "Content Manager", icon: FileText },
-      { label: "Media Library", icon: Image, phase: 4 },
+      { to: "/media", label: "Media Library", icon: Image, media: true },
       { label: "Releases", icon: Rocket, phase: 5 },
     ],
   },
@@ -173,8 +176,11 @@ function UserMenu() {
 }
 
 export function AppShell() {
-  const { me, settings } = app.useRouteContext();
-  const groups = GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => !i.superAdmin || isSuperAdmin(me)) }));
+  const { me, settings, permissions } = app.useRouteContext();
+  const groups = GROUPS.map((g) => ({
+    ...g,
+    items: g.items.filter((i) => (!i.superAdmin || isSuperAdmin(me)) && (!i.media || can(permissions, "read", UPLOAD_SUBJECT))),
+  }));
 
   return (
     <div className="flex h-screen overflow-hidden bg-background text-foreground">

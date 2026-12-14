@@ -65,7 +65,9 @@ describe("papéis e permissões", () => {
         expect(roles[0].userCount).toBe(1)
         expect(call("GET", "/admin/users/me/permissions", nil, s.owner).body.data).toEqual({ superAdmin: true, permissions: [] })
         const author = call("GET", "/admin/roles/author", nil, s.owner).body.data
-        expect(author.permissions.filter((p) => p.ownOnly).map((p) => p.action).sort()).toEqual(["delete", "read", "update"])
+        expect(author.permissions.filter((p) => p.ownOnly && p.subject == "*").map((p) => p.action).sort()).toEqual(["delete", "read", "update"])
+        // a Media Library tem permissões próprias: o autor vê tudo e só altera o seu
+        expect(author.permissions.filter((p) => p.ownOnly && p.subject == "plugin::upload").map((p) => p.action).sort()).toEqual(["delete", "update"])
     })
 
     test("author: cria, vê e altera só os seus documentos, e não publica", () => {
@@ -74,7 +76,8 @@ describe("papéis e permissões", () => {
         s.authorId = id
         const perms = call("GET", "/admin/users/me/permissions", nil, token).body.data
         expect(perms.superAdmin).toBe(false)
-        expect(perms.permissions).toHaveLength(4)
+        expect(perms.permissions.filter((p) => p.subject == "*")).toHaveLength(4)
+        expect(perms.permissions.filter((p) => p.subject == "plugin::upload")).toHaveLength(4)
 
         const mine = call("POST", `/admin/content-manager/${ART}`, { data: { title: "Do autor" } }, token)
         expect(mine.status).toBe(201)

@@ -20,6 +20,7 @@ export const ATTRIBUTE_TYPES = [
   "time",
   "json",
   "relation",
+  "media",
 ] as const;
 
 export type AttributeType = (typeof ATTRIBUTE_TYPES)[number];
@@ -45,6 +46,8 @@ export interface Attribute {
   target?: string;
   mappedBy?: string;
   onDelete?: "setNull" | "restrict";
+  multiple?: boolean;
+  allowedTypes?: MediaKind[];
 }
 
 export interface Definition {
@@ -205,4 +208,100 @@ export interface EndUser {
   createdAt: string;
   updatedAt: string;
   role: { id: number; type: string; name: string };
+}
+
+// ---------------------------------------------------------------- fase 4: Media Library
+
+export const MEDIA_KINDS = ["images", "videos", "audios", "files"] as const;
+export type MediaKind = (typeof MEDIA_KINDS)[number];
+
+// sujeito das permissões da Media Library (o "*" não o cobre)
+export const UPLOAD_SUBJECT = "plugin::upload";
+export const UPLOAD_ADMIN_ACTIONS = ["read", "create", "update", "delete"] as const;
+export const UPLOAD_API_ACTIONS = ["find", "findOne", "create", "delete"] as const;
+
+export interface MediaFormat {
+  name: string;
+  hash: string;
+  ext: string;
+  mime: string;
+  width: number;
+  height: number;
+  size: number; // KB
+  sizeInBytes: number;
+  url: string;
+}
+
+export interface MediaFile {
+  id: number;
+  documentId: string;
+  name: string;
+  alternativeText: string | null;
+  caption: string | null;
+  width: number | null;
+  height: number | null;
+  formats: Partial<Record<"thumbnail" | "small" | "medium" | "large", MediaFormat>> | null;
+  hash: string;
+  ext: string;
+  mime: string;
+  size: number; // KB
+  url: string; // relativo (/uploads/…) no disco local, absoluto no S3
+  provider: string;
+  folderId: number | null;
+  folder?: { id: number; name: string } | null;
+  folderPath?: { id: number; name: string }[];
+  createdBy?: { id: number; firstname: string; lastname: string } | null;
+  usage?: MediaUsage[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MediaUsage {
+  uid: string;
+  displayName: string;
+  kind: Kind;
+  documentId: string;
+  field: string;
+  published: boolean;
+}
+
+export interface MediaFolder {
+  id: number;
+  name: string;
+  parentId: number | null;
+  fileCount: number;
+  folderCount: number;
+  path?: { id: number; name: string }[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MediaStats {
+  files: number;
+  folders: number;
+  size: number; // KB
+  images: number;
+  videos: number;
+  audios: number;
+  others: number;
+}
+
+export type MediaSort =
+  | "createdAt:desc"
+  | "createdAt:asc"
+  | "updatedAt:desc"
+  | "updatedAt:asc"
+  | "name:asc"
+  | "name:desc"
+  | "size:desc"
+  | "size:asc";
+
+export interface MediaQuery {
+  page?: number;
+  pageSize?: number;
+  q?: string;
+  // ausente: todas as pastas (pesquisa); null: raiz
+  folder?: number | null;
+  type?: MediaKind | "";
+  sort?: MediaSort;
 }

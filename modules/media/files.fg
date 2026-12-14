@@ -1,0 +1,596 @@
+// Media Library: ficheiros e pastas.
+//
+// Carregar um ficheiro: o corpo multipart já está em disco (ctx.req.form com
+// toDisk); o tipo verdadeiro das imagens lê-se dos primeiros bytes, não do que
+// o cliente diz. Das imagens JPEG, PNG e WebP geram-se variantes como no Strapi:
+// thumbnail (245×156) e small/medium/large (500/750/1000 de largura) quando o
+// original é maior. O original e as variantes vão para o provider (disco ou S3);
+// a linha em fogucms_files só se grava depois de os objectos estarem guardados,
+// e, se falhar, os objectos são apagados.
+//
+// Apagar: primeiro a base de dados (numa transacção), depois os objectos; um
+// objecto que não se consiga apagar fica registado no log, não falha o pedido.
+import crypto from "fogu:crypto"
+import fs from "fogu:fs"
+import image from "fogu:image"
+import json from "fogu:json"
+import log from "fogu:log"
+import regex from "fogu:regex"
+import * as dbx from "../../core/db.fg"
+import * as errors from "../../core/errors.fg"
+import { q } from "../../core/ident.fg"
+import { slugify } from "../content/validate.fg"
+import * as model from "./model.fg"
+
+const EXT = regex.compile("^\\.[a-z0-9]{1,10}$")?
+const DIGITS = regex.compile("^[0-9]{1,18}$")?
+const MAX_PAGE_SIZE = 200
+// acima disto não se descodifica a imagem (memória): fica sem variantes
+const MAX_PIXELS = 50000000
+const MAX_DECODE_BYTES = 40 * 1024 * 1024
+
+const BREAKPOINTS = [["large", 1000], ["medium", 750], ["small", 500]]
+const ENCODABLE = { "image/jpeg": "jpeg", "image/png": "png", "image/webp": "webp" }
+
+// extensão → tipo MIME, quando não é uma imagem reconhecida pelos bytes
+const MIME_BY_EXT = {
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp",
+    ".svg": "image/svg+xml", ".avif": "image/avif", ".bmp": "image/bmp", ".ico": "image/x-icon", ".tif": "image/tiff", ".tiff": "image/tiff",
+    ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".m4v": "video/x-m4v", ".avi": "video/x-msvideo", ".mkv": "video/x-matroska",
+    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg", ".oga": "audio/ogg", ".m4a": "audio/mp4", ".flac": "audio/flac", ".aac": "audio/aac",
+    ".pdf": "application/pdf", ".zip": "application/zip", ".json": "application/json", ".csv": "text/csv", ".txt": "text/plain", ".md": "text/markdown",
+    ".doc": "application/msword", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xls": "application/vnd.ms-excel", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".ppt": "application/vnd.ms-powerpoint", ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+}
+
+const SORTS = {
+    "createdAt:desc": "f.created_at DESC, f.id DESC",
+    "createdAt:asc": "f.created_at ASC, f.id ASC",
+    "updatedAt:desc": "f.updated_at DESC, f.id DESC",
+    "updatedAt:asc": "f.updated_at ASC, f.id ASC",
+    "name:asc": "lower(f.name) ASC, f.id ASC",
+    "name:desc": "lower(f.name) DESC, f.id DESC",
+    "size:desc": "f.size DESC, f.id DESC",
+    "size:asc": "f.size ASC, f.id ASC",
+}
+const FOLDER_SORTS = {
+    "name:asc": "lower(d.name) ASC, d.id ASC",
+    "name:desc": "lower(d.name) DESC, d.id DESC",
+    "createdAt:desc": "d.created_at DESC, d.id DESC",
+    "createdAt:asc": "d.created_at ASC, d.id ASC",
+    "updatedAt:desc": "d.updated_at DESC, d.id DESC",
+    "updatedAt:asc": "d.updated_at ASC, d.id ASC",
+}
+
+// tipo de imagem pelos primeiros bytes (nil: não é uma imagem que se processe)
+fn sniff(b) {
+    if len(b) < 12 { return nil }
+    if b[0] == 255 && b[1] == 216 && b[2] == 255 { return "image/jpeg" }
+    if b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71 { return "image/png" }
+    if b[0] == 71 && b[1] == 73 && b[2] == 70 && b[3] == 56 { return "image/gif" }
+    if b[0] == 82 && b[1] == 73 && b[2] == 70 && b[3] == 70 && b[8] == 87 && b[9] == 69 && b[10] == 66 && b[11] == 80 { return "image/webp" }
+    return nil
+}
+
+// "Foto de Férias.JPG" → { base: "Foto de Férias", ext: ".jpg" }
+fn splitName(filename) {
+    let name = filename.replace("\\", "/")
+    const parts = name.split("/")
+    name = parts[len(parts) - 1].trim()
+    const dots = name.split(".")
+    if len(dots) < 2 || dots[0] == "" && len(dots) == 2 { return { base: name, ext: "" } }
+    const ext = "." + dots[len(dots) - 1].lower()
+    const base = dots.slice(0, len(dots) - 1).join(".")
+    if !EXT.test(ext) { return { base: name, ext: "" } }
+    return { base: base, ext: ext }
+}
+
+fn kb(bytes) {
+    return float(int(float(bytes) / 10.0 + 0.5)) / 100.0
+}
+
+fn textOpt(data, key, max, issues) {
+    if !data.has(key) { return [false, nil] }
+    const v = data[key]
+    if v == nil { return [true, nil] }
+    if typeof(v) != "str" { issues.push({ path: key, message: "tem de ser texto" }); return [false, nil] }
+    const t = v.trim()
+    if len(t) > max { issues.push({ path: key, message: `no máximo ${max} caracteres` }); return [false, nil] }
+    return [true, if t == "" { nil } else { t }]
+}
+
+// id de pasta vindo do pedido: nil/"" / "null" / "root" = raiz
+export fn folderIdOf(v) {
+    if v == nil || v == "" || v == "null" || v == "root" { return nil, nil }
+    if typeof(v) == "int" && v > 0 { return v, nil }
+    if typeof(v) == "str" && DIGITS.test(v) { return int(v)?, nil }
+    if typeof(v) == "map" { return folderIdOf(v.id) }
+    return nil, errors.badRequest("pasta inválida")
+}
+
+fn idOf(v) {
+    if typeof(v) == "int" && v > 0 { return v }
+    if typeof(v) == "str" && DIGITS.test(v) {
+        const [n, _e] = int(v)
+        return n
+    }
+    return nil
+}
+
+fn idsOf(v) {
+    if typeof(v) != "list" { return nil, errors.badRequest("lista de ids esperada") }
+    if len(v) > 500 { return nil, errors.badRequest("no máximo 500 de cada vez") }
+    let out = []
+    for x in v {
+        const id = idOf(x)
+        if id == nil { return nil, errors.badRequest(`id inválido: ${x}`) }
+        if !out.contains(id) { out.push(id) }
+    }
+    return out, nil
+}
+
+fn toFolder(row) {
+    return {
+        id: row.id,
+        name: row.name,
+        parentId: row.parent_id,
+        fileCount: row.file_count ?? 0,
+        folderCount: row.folder_count ?? 0,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+    }
+}
+
+const FOLDER_COLUMNS = "d.id, d.name, d.parent_id, d.created_at, d.updated_at, (SELECT count(*)::int FROM fogucms_files x WHERE x.folder_id = d.id) AS file_count, (SELECT count(*)::int FROM fogucms_folders y WHERE y.parent_id = d.id) AS folder_count"
+
+// cfg: { maxBytes }; storage: provider de storage.fg; schemas: registo dos modelos
+export fn create(db, storage, schemas, cfg) {
+    let svc = {}
+
+    // ------------------------------------------------------------ pastas
+
+    let folderRow = fn(id) {
+        return db.one(`SELECT ${FOLDER_COLUMNS} FROM fogucms_folders d WHERE d.id = $1`, [id])
+    }
+
+    // caminho da raiz até à pasta (inclusive)
+    let pathOf = fn(id) {
+        if id == nil { return [], nil }
+        const rows = db.query("WITH RECURSIVE up AS (SELECT id, name, parent_id, 0 AS depth FROM fogucms_folders WHERE id = $1 UNION ALL SELECT f.id, f.name, f.parent_id, up.depth + 1 FROM fogucms_folders f JOIN up ON f.id = up.parent_id WHERE up.depth < 100) SELECT id, name FROM up ORDER BY depth DESC", [id])?
+        return rows.map((r) => ({ id: r.id, name: r.name })), nil
+    }
+
+    let nameClash = fn(e) {
+        if dbx.uniqueConstraint(e) == "fogucms_folders_name" {
+            return errors.validation("dados inválidos", [{ path: "name", message: "já existe uma pasta com este nome aqui" }])
+        }
+        if dbx.isForeignKey(e) { return errors.validation("dados inválidos", [{ path: "parent", message: "pasta não encontrada" }]) }
+        return e
+    }
+
+    let folderName = fn(v, issues) {
+        if typeof(v) != "str" || v.trim() == "" { issues.push({ path: "name", message: "obrigatório" }); return nil }
+        const t = v.trim()
+        if len(t) > 120 { issues.push({ path: "name", message: "no máximo 120 caracteres" }); return nil }
+        if t.contains("/") || t.contains("\\") { issues.push({ path: "name", message: "não pode ter / nem \\" }); return nil }
+        return t
+    }
+
+    // subpastas de `parentId` (nil = raiz)
+    svc.folders = fn(parentId, sort = nil) {
+        const order = FOLDER_SORTS[sort ?? "name:asc"] ?? FOLDER_SORTS["name:asc"]
+        const rows = if parentId == nil {
+            db.query(`SELECT ${FOLDER_COLUMNS} FROM fogucms_folders d WHERE d.parent_id IS NULL ORDER BY ${order}`)?
+        } else {
+            db.query(`SELECT ${FOLDER_COLUMNS} FROM fogucms_folders d WHERE d.parent_id = $1 ORDER BY ${order}`, [parentId])?
+        }
+        return rows.map(toFolder), nil
+    }
+
+    // todas as pastas, para a árvore lateral (lista plana com parentId)
+    svc.tree = fn() {
+        const rows = db.query("SELECT d.id, d.name, d.parent_id, d.created_at, d.updated_at, (SELECT count(*)::int FROM fogucms_files x WHERE x.folder_id = d.id) AS file_count, (SELECT count(*)::int FROM fogucms_folders y WHERE y.parent_id = d.id) AS folder_count FROM fogucms_folders d ORDER BY lower(d.name), d.id")?
+        return rows.map(toFolder), nil
+    }
+
+    svc.folder = fn(id) {
+        const row = folderRow(id)?
+        if row == nil { return nil, errors.notFound("pasta não encontrada") }
+        let f = toFolder(row)
+        f.path = pathOf(id)?
+        return f, nil
+    }
+
+    // { name, parent? }
+    svc.createFolder = fn(data, actorId = nil) {
+        if typeof(data) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto") }
+        let issues = []
+        const name = folderName(data.name, issues)
+        const parent = folderIdOf(data.parent)?
+        if len(issues) > 0 { return nil, errors.validation("dados inválidos", issues) }
+        const [row, e] = db.one("INSERT INTO fogucms_folders (name, parent_id, created_by_id) VALUES ($1, $2, $3) RETURNING id", [name, parent, actorId])
+        if e != nil { return nil, nameClash(e) }
+        return svc.folder(row.id)
+    }
+
+    // { name?, parent? } — mudar parent move a pasta (e tudo o que tem dentro)
+    svc.updateFolder = fn(id, data) {
+        if typeof(data) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto") }
+        let issues = []
+        const name = if data.has("name") { folderName(data.name, issues) } else { nil }
+        const moving = data.has("parent")
+        const parent = if moving { folderIdOf(data.parent)? } else { nil }
+        if len(issues) > 0 { return nil, errors.validation("dados inválidos", issues) }
+        const [_v, e] = dbx.tx(db, () => {
+            const row = db.one("SELECT id FROM fogucms_folders WHERE id = $1 FOR UPDATE", [id])?
+            if row == nil { return nil, errors.notFound("pasta não encontrada") }
+            if name != nil { db.run("UPDATE fogucms_folders SET name = $2, updated_at = now() WHERE id = $1", [id, name])? }
+            if moving {
+                if parent != nil {
+                    // não pode ir para dentro de si mesma
+                    const chain = pathOf(parent)?
+                    if len(chain) == 0 { return nil, errors.validation("dados inválidos", [{ path: "parent", message: "pasta não encontrada" }]) }
+                    if chain.any((c) => c.id == id) { return nil, errors.validation("dados inválidos", [{ path: "parent", message: "uma pasta não pode ir para dentro de si mesma" }]) }
+                }
+                db.run("UPDATE fogucms_folders SET parent_id = $2, updated_at = now() WHERE id = $1", [id, parent])?
+            }
+            return nil, nil
+        })
+        if e != nil { return nil, nameClash(e) }
+        return svc.folder(id)
+    }
+
+    // ------------------------------------------------------------ ficheiros
+
+    let keysOf = fn(row) {
+        let keys = [row.hash + row.ext]
+        if row.formats != nil {
+            for _name, f in row.formats { keys.push(f.hash + f.ext) }
+        }
+        return keys
+    }
+
+    let discard = fn(keys) {
+        for k in keys {
+            const [_r, e] = storage.remove(k)
+            if e != nil { log.warn("não consegui apagar um objecto da media library", { key: k, msg: e.message }) }
+        }
+    }
+
+    let fileRow = fn(id) {
+        return db.one(`SELECT ${model.columns("f")}, fd.name AS __folder_name, cu.firstname AS __cb_first, cu.lastname AS __cb_last FROM fogucms_files f LEFT JOIN fogucms_folders fd ON fd.id = f.folder_id LEFT JOIN fogucms_admin_users cu ON cu.id = f.created_by_id WHERE f.id = $1`, [id])
+    }
+
+    let withExtras = fn(row) {
+        let f = model.toFile(row)
+        f.folder = if row.folder_id == nil { nil } else { { id: row.folder_id, name: row.__folder_name } }
+        f.createdBy = if row.created_by_id == nil { nil } else { { id: row.created_by_id, firstname: row.__cb_first, lastname: row.__cb_last } }
+        return f
+    }
+
+    svc.get = fn(id) {
+        const row = fileRow(id)?
+        if row == nil { return nil, errors.notFound("ficheiro não encontrado") }
+        let f = withExtras(row)
+        f.folderPath = pathOf(row.folder_id)?
+        return f, nil
+    }
+
+    // quem criou o ficheiro (para permissões "só os seus"); 404 se não existir
+    svc.ownerOf = fn(id) {
+        const r = db.one("SELECT created_by_id FROM fogucms_files WHERE id = $1", [id])?
+        if r == nil { return nil, errors.notFound("ficheiro não encontrado") }
+        return r.created_by_id, nil
+    }
+
+    // params: { page, pageSize, q, folder (id | "root" | nil = todas), type, sort, ownerId, ids }
+    svc.list = fn(params) {
+        let where = ["TRUE"]
+        let args = []
+        let add = fn(v) {
+            args.push(v)
+            return "$" + str(len(args))
+        }
+        if params.has("folder") {
+            const folder = folderIdOf(params.folder)?
+            if folder == nil { where.push("f.folder_id IS NULL") } else { where.push(`f.folder_id = ${add(folder)}`) }
+        }
+        if typeof(params.q) == "str" && params.q.trim() != "" {
+            const term = "%" + params.q.trim().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            const p = add(term)
+            where.push(`(lower(f.name) LIKE ${p} ESCAPE '\\' OR lower(coalesce(f.alternative_text, '')) LIKE ${p} ESCAPE '\\' OR lower(coalesce(f.caption, '')) LIKE ${p} ESCAPE '\\')`)
+        }
+        if params.type != nil && params.type != "" {
+            const kinds = if typeof(params.type) == "list" { params.type } else { params.type.split(",") }
+            let conds = []
+            for k in kinds {
+                if !["images", "videos", "audios", "files"].contains(k) { return nil, errors.badRequest(`type: images, videos, audios ou files`) }
+                conds.push(model.kindCond(k, "f"))
+            }
+            where.push("(" + conds.join(" OR ") + ")")
+        }
+        if params.ownerId != nil { where.push(`f.created_by_id = ${add(params.ownerId)}`) }
+        if params.ids != nil { where.push(`f.id = ANY(${add(params.ids)})`) }
+        const order = SORTS[params.sort ?? "createdAt:desc"]
+        if order == nil { return nil, errors.badRequest(`sort: um de ${SORTS.keys().join(", ")}`) }
+        const page = idOf(params.page ?? 1) ?? 1
+        let size = idOf(params.pageSize ?? 50) ?? 50
+        if size > MAX_PAGE_SIZE { size = MAX_PAGE_SIZE }
+        const cond = where.join(" AND ")
+        const rows = db.query(`SELECT ${model.columns("f")}, fd.name AS __folder_name, cu.firstname AS __cb_first, cu.lastname AS __cb_last FROM fogucms_files f LEFT JOIN fogucms_folders fd ON fd.id = f.folder_id LEFT JOIN fogucms_admin_users cu ON cu.id = f.created_by_id WHERE ${cond} ORDER BY ${order} LIMIT ${size} OFFSET ${(page - 1) * size}`, args)?
+        const total = db.one(`SELECT count(*)::int AS n FROM fogucms_files f WHERE ${cond}`, args)?.n
+        return {
+            results: rows.map(withExtras),
+            pagination: { page: page, pageSize: size, pageCount: (total + size - 1) / size, total: total },
+        }, nil
+    }
+
+    // variantes de uma imagem já descodificada; devolve (formats, chaves guardadas)
+    let variants = fn(img, hash, ext, mime, tmp) {
+        const enc = ENCODABLE[mime]
+        let formats = {}
+        let stored = []
+        // a thumbnail cabe em 245×156; as outras limitam a largura
+        let specs = []
+        if img.width > 245 || img.height > 156 { specs.push("thumbnail") }
+        for bp in BREAKPOINTS {
+            if img.width > bp[1] { specs.push(bp[0]) }
+        }
+        for name in specs {
+            let out = nil
+            if name == "thumbnail" {
+                out = img.thumbnail(245, 156)
+            } else {
+                const width = BREAKPOINTS.find((bp) => bp[0] == name)[1]
+                out = img.resize(width)
+            }
+            const bytes = out.encode(enc)?
+            const vhash = `${name}_${hash}`
+            const path = `${tmp}/${vhash}${ext}`
+            fs.writeBytes(path, bytes)?
+            const url = storage.put(path, vhash + ext, mime)?
+            stored.push(vhash + ext)
+            fs.remove(path)
+            formats[name] = {
+                name: `${name}_${hash}${ext}`,
+                hash: vhash,
+                ext: ext,
+                mime: mime,
+                path: nil,
+                width: out.width,
+                height: out.height,
+                size: kb(len(bytes)),
+                sizeInBytes: len(bytes),
+                url: url,
+            }
+        }
+        return [formats, stored], nil
+    }
+
+    // guarda um ficheiro carregado; info: { name?, alternativeText?, caption? }
+    let store = fn(upload, folderId, info, actorId) {
+        if upload.size > cfg.maxBytes { return nil, errors.validation("ficheiro demasiado grande", [{ path: "files", message: `${upload.filename}: no máximo ${cfg.maxSize}` }]) }
+        if upload.size == 0 { return nil, errors.validation("ficheiro vazio", [{ path: "files", message: `${upload.filename}: está vazio` }]) }
+        const parts = splitName(upload.filename ?? "ficheiro")
+        let slugBase = slugify(parts.base)
+        if len(slugBase) > 60 { slugBase = slugBase.slice(0, 60) }
+        if slugBase == "" { slugBase = "ficheiro" }
+        const hash = `${slugBase}_${crypto.randomHex(5)}`
+        let ext = parts.ext
+        let mime = MIME_BY_EXT[ext] ?? upload.contentType ?? "application/octet-stream"
+        if typeof(mime) != "str" || !mime.contains("/") || len(mime) > 120 { mime = "application/octet-stream" }
+        let width = nil
+        let height = nil
+        let formats = nil
+        let stored = []
+        const tmp = fs.tempDir() + "fogucms-" + crypto.randomHex(6)
+        fs.mkdir(tmp)
+        const [_ok, e] = (fn() {
+            // imagens: o tipo vem dos bytes, e a extensão acompanha-o
+            const looksImage = mime.starts_with("image/") || MIME_BY_EXT[ext] == nil
+            if looksImage && upload.size <= MAX_DECODE_BYTES {
+                const buf = fs.readBytes(upload.path)?
+                const real = sniff(buf)
+                if real != nil {
+                    mime = real
+                    if MIME_BY_EXT[ext] != real { ext = { "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp" }[real] }
+                    const [img, de] = image.decode(buf)
+                    if de == nil {
+                        width = img.width
+                        height = img.height
+                        if ENCODABLE.has(real) && width * height <= MAX_PIXELS {
+                            const r = variants(img, hash, ext, mime, tmp)?
+                            if len(r[0]) > 0 { formats = r[0] }
+                            for k in r[1] { stored.push(k) }
+                        }
+                    }
+                } else if mime.starts_with("image/") && mime != "image/svg+xml" && !["image/avif", "image/bmp", "image/x-icon", "image/tiff"].contains(mime) {
+                    // diz-se imagem mas não é: guarda-se como ficheiro genérico
+                    mime = "application/octet-stream"
+                }
+            }
+            const url = storage.put(upload.path, hash + ext, mime)?
+            stored.push(hash + ext)
+            const name = info.name ?? (parts.base + parts.ext)
+            const row = db.one("INSERT INTO fogucms_files (name, alternative_text, caption, width, height, formats, hash, ext, mime, size, url, provider, folder_id, created_by_id) VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id", [
+                name, info.alternativeText, info.caption, width, height,
+                if formats == nil { nil } else { json.stringify(formats) },
+                hash, ext, mime, kb(upload.size), url, storage.name, folderId, actorId,
+            ])?
+            return row.id, nil
+        })()
+        fs.removeAll(tmp)
+        if e != nil {
+            discard(stored)
+            if dbx.isForeignKey(e) { return nil, errors.validation("dados inválidos", [{ path: "folder", message: "pasta não encontrada" }]) }
+            return nil, e
+        }
+        return _ok, nil
+    }
+
+    // fileInfo de um ficheiro (texto JSON ou mapa) → { name, alternativeText, caption, folder? }
+    let infoOf = fn(raw) {
+        if raw == nil { return {}, nil }
+        let v = raw
+        if typeof(raw) == "str" {
+            const [parsed, e] = json.parse(raw)
+            if e != nil { return nil, errors.badRequest("fileInfo: JSON inválido") }
+            v = parsed
+        }
+        if typeof(v) != "map" { return nil, errors.badRequest("fileInfo: objecto esperado") }
+        let issues = []
+        const n = textOpt(v, "name", 255, issues)
+        const alt = textOpt(v, "alternativeText", 1000, issues)
+        const cap = textOpt(v, "caption", 1000, issues)
+        if len(issues) > 0 { return nil, errors.validation("fileInfo inválido", issues) }
+        return { name: n[1], alternativeText: alt[1], caption: cap[1], folder: v.folder }, nil
+    }
+
+    // uploads: lista de UploadedFile; opts: { folder, fileInfo (um ou lista), actorId }
+    svc.upload = fn(uploads, opts = {}) {
+        if len(uploads) == 0 { return nil, errors.validation("sem ficheiros", [{ path: "files", message: "escolha um ou mais ficheiros" }]) }
+        if len(uploads) > 50 { return nil, errors.badRequest("no máximo 50 ficheiros por pedido") }
+        const infos = if typeof(opts.fileInfo) == "list" { opts.fileInfo } else { [opts.fileInfo] }
+        let folderId = folderIdOf(opts.folder)?
+        let ids = []
+        for i, up in uploads {
+            const info = infoOf(if i < len(infos) { infos[i] } else { nil })?
+            const target = if info.folder != nil { folderIdOf(info.folder)? } else { folderId }
+            const [id, e] = store(up, target, info, opts.actorId)
+            if e != nil {
+                // os anteriores ficam: o painel mostra o erro do que falhou
+                if len(ids) == 0 { return nil, e }
+                log.warn("um ficheiro de um upload múltiplo falhou", { name: up.filename, msg: e.message })
+                continue
+            }
+            ids.push(id)
+        }
+        let out = []
+        for id in ids { out.push(svc.get(id)?) }
+        return out, nil
+    }
+
+    // { name?, alternativeText?, caption?, folder? }
+    svc.update = fn(id, data) {
+        if typeof(data) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto") }
+        let issues = []
+        const n = textOpt(data, "name", 255, issues)
+        if n[0] && n[1] == nil { issues.push({ path: "name", message: "obrigatório" }) }
+        const alt = textOpt(data, "alternativeText", 1000, issues)
+        const cap = textOpt(data, "caption", 1000, issues)
+        const moving = data.has("folder")
+        const folder = if moving { folderIdOf(data.folder)? } else { nil }
+        if len(issues) > 0 { return nil, errors.validation("dados inválidos", issues) }
+        let sets = ["updated_at = now()"]
+        let args = [id]
+        let set = fn(col, v) {
+            args.push(v)
+            sets.push(`${col} = $${len(args)}`)
+        }
+        if n[0] { set("name", n[1]) }
+        if alt[0] { set("alternative_text", alt[1]) }
+        if cap[0] { set("caption", cap[1]) }
+        if moving { set("folder_id", folder) }
+        const [count, e] = db.run(`UPDATE fogucms_files SET ${sets.join(", ")} WHERE id = $1`, args)
+        if e != nil {
+            if dbx.isForeignKey(e) { return nil, errors.validation("dados inválidos", [{ path: "folder", message: "pasta não encontrada" }]) }
+            return nil, e
+        }
+        if count == 0 { return nil, errors.notFound("ficheiro não encontrado") }
+        return svc.get(id)
+    }
+
+    // apaga ficheiros por id; devolve os ficheiros apagados
+    let removeIds = fn(ids) {
+        if len(ids) == 0 { return [], nil }
+        const rows = db.query(`DELETE FROM fogucms_files f WHERE f.id = ANY($1) RETURNING ${model.columns("f")}`, [ids])?
+        let keys = []
+        for r in rows { for k in keysOf(r) { keys.push(k) } }
+        discard(keys)
+        return rows.map(model.toFile), nil
+    }
+
+    svc.remove = fn(id) {
+        const out = removeIds([id])?
+        if len(out) == 0 { return nil, errors.notFound("ficheiro não encontrado") }
+        return out[0], nil
+    }
+
+    // { files?: [ids], folders?: [ids] } — pastas com todo o conteúdo
+    svc.removeMany = fn(data) {
+        if typeof(data) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto") }
+        const fileIds = if data.files == nil { [] } else { idsOf(data.files)? }
+        const folderIds = if data.folders == nil { [] } else { idsOf(data.folders)? }
+        let inside = []
+        if len(folderIds) > 0 {
+            const rows = db.query("WITH RECURSIVE down AS (SELECT id FROM fogucms_folders WHERE id = ANY($1) UNION SELECT f.id FROM fogucms_folders f JOIN down ON f.parent_id = down.id) SELECT x.id FROM fogucms_files x WHERE x.folder_id IN (SELECT id FROM down)", [folderIds])?
+            inside = rows.map((r) => r.id)
+        }
+        let all = fileIds.clone()
+        for id in inside { if !all.contains(id) { all.push(id) } }
+        const files = removeIds(all)?
+        let folders = 0
+        if len(folderIds) > 0 { folders = db.run("DELETE FROM fogucms_folders WHERE id = ANY($1)", [folderIds])? }
+        return { files: len(files), folders: folders }, nil
+    }
+
+    svc.removeFolder = fn(id) {
+        const row = folderRow(id)?
+        if row == nil { return nil, errors.notFound("pasta não encontrada") }
+        return svc.removeMany({ folders: [id] })
+    }
+
+    // { files?: [ids], folders?: [ids], destination: id | null }
+    svc.move = fn(data) {
+        if typeof(data) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto") }
+        const fileIds = if data.files == nil { [] } else { idsOf(data.files)? }
+        const folderIds = if data.folders == nil { [] } else { idsOf(data.folders)? }
+        const dest = folderIdOf(data.destination)?
+        const [_v, e] = dbx.tx(db, () => {
+            if dest != nil {
+                const chain = pathOf(dest)?
+                if len(chain) == 0 { return nil, errors.validation("dados inválidos", [{ path: "destination", message: "pasta não encontrada" }]) }
+                for c in chain {
+                    if folderIds.contains(c.id) { return nil, errors.validation("dados inválidos", [{ path: "destination", message: "uma pasta não pode ir para dentro de si mesma" }]) }
+                }
+            }
+            if len(fileIds) > 0 { db.run("UPDATE fogucms_files SET folder_id = $2, updated_at = now() WHERE id = ANY($1)", [fileIds, dest])? }
+            if len(folderIds) > 0 { db.run("UPDATE fogucms_folders SET parent_id = $2, updated_at = now() WHERE id = ANY($1)", [folderIds, dest])? }
+            return nil, nil
+        })
+        if e != nil { return nil, nameClash(e) }
+        return { files: len(fileIds), folders: len(folderIds) }, nil
+    }
+
+    // ficheiros e pastas (incluindo o que está dentro das pastas) que não são de ownerId
+    svc.foreignCount = fn(fileIds, folderIds, ownerId) {
+        const fids = idsOf(fileIds)?
+        const dids = idsOf(folderIds)?
+        const r = db.one("WITH RECURSIVE down AS (SELECT id, created_by_id FROM fogucms_folders WHERE id = ANY($2) UNION SELECT f.id, f.created_by_id FROM fogucms_folders f JOIN down ON f.parent_id = down.id) SELECT (SELECT count(*)::int FROM down WHERE created_by_id IS DISTINCT FROM $3) + (SELECT count(*)::int FROM fogucms_files x WHERE (x.id = ANY($1) OR x.folder_id IN (SELECT id FROM down)) AND x.created_by_id IS DISTINCT FROM $3) AS n", [fids, dids, ownerId])?
+        return r.n, nil
+    }
+
+    // onde um ficheiro é usado: [{ uid, displayName, documentId, field, published }]
+    svc.usage = fn(id) {
+        let out = []
+        for schema in schemas.list() {
+            for a in schema.attributes {
+                if a.media == nil { continue }
+                const rows = db.query(`SELECT DISTINCT e.document_id, (e.published_at IS NOT NULL) AS published FROM ${q(a.media.joinTable)} j JOIN ${q(schema.table)} e ON e.id = j.entry_id WHERE j.file_id = $1 LIMIT 50`, [id])?
+                for r in rows {
+                    out.push({ uid: schema.uid, displayName: schema.displayName, kind: schema.kind, documentId: r.document_id, field: a.name, published: r.published })
+                }
+            }
+        }
+        return out, nil
+    }
+
+    // espaço ocupado e contagens, para o painel
+    svc.stats = fn() {
+        const r = db.one("SELECT count(*)::int AS files, coalesce(sum(size), 0)::float8 AS size, count(*) FILTER (WHERE mime LIKE 'image/%')::int AS images, count(*) FILTER (WHERE mime LIKE 'video/%')::int AS videos, count(*) FILTER (WHERE mime LIKE 'audio/%')::int AS audios, (SELECT count(*)::int FROM fogucms_folders) AS folders FROM fogucms_files")?
+        return { files: r.files, folders: r.folders, size: r.size, images: r.images, videos: r.videos, audios: r.audios, others: r.files - r.images - r.videos - r.audios }, nil
+    }
+
+    return svc
+}

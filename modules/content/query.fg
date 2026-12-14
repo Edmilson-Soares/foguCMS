@@ -72,7 +72,7 @@ fn filterable(schema, name, admin) {
     if SYSTEM.has(name) { return SYSTEM[name] }
     const a = schema.byName[name]
     if a == nil { return nil }
-    if a.type == "password" || a.type == "json" { return nil }
+    if a.type == "password" || a.type == "json" || a.type == "media" { return nil }
     if a.private && !admin { return nil }
     return a
 }
@@ -314,7 +314,7 @@ export fn fields(schema, value, admin) {
     for name in names {
         if SYSTEM.has(name) { continue }
         const a = schema.byName[name]
-        if a == nil || a.type == "relation" || a.type == "password" || (a.private && !admin) {
+        if a == nil || a.type == "relation" || a.type == "media" || a.type == "password" || (a.private && !admin) {
             return nil, errors.badRequest(`fields: campo desconhecido: ${name}`)
         }
         out[name] = true
@@ -328,10 +328,11 @@ export fn populate(schema, value, admin, depth = 0) {
     if value == nil { return {}, nil }
     if depth > MAX_DEPTH { return nil, errors.badRequest("populate: demasiado fundo") }
     let out = {}
-    let relationNames = schema.attributes.filter((a) => a.type == "relation" && (!a.private || admin)).map((a) => a.name)
+    // relações e campos media
+    let relationNames = schema.attributes.filter((a) => (a.type == "relation" || a.type == "media") && (!a.private || admin)).map((a) => a.name)
     let take = fn(name, params) {
         const a = schema.byName[name]
-        if a == nil || a.type != "relation" || (a.private && !admin) {
+        if a == nil || (a.type != "relation" && a.type != "media") || (a.private && !admin) {
             return errors.badRequest(`populate: relação desconhecida: ${name}`)
         }
         out[name] = params
