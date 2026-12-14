@@ -1,0 +1,250 @@
+// Administradores do painel.
+//
+// Papéis da fase 2 (o RBAC fino chega na fase 3):
+//   super-admin  tudo: modelos, administradores e definições
+//   editor       Content Manager (todos os conteúdos)
+//   author       Content Manager (igual ao editor até à fase 3)
+import password from "fogu:password"
+import regex from "fogu:regex"
+import * as errors from "../../core/errors.fg"
+import * as dbx from "../../core/db.fg"
+
+export const ROLES = ["super-admin", "editor", "author"]
+const REGISTER_LOCK = 7164103
+
+const EMAIL = regex.compile("^[^@\\s]{1,64}@[^@\\s]{1,255}\\.[^@\\s]{1,63}$")?
+const HAS_LETTER = regex.compile("[A-Za-z]")?
+const HAS_DIGIT = regex.compile("[0-9]")?
+
+// hash usado quando o email não existe, para o tempo de resposta não o revelar
+const DUMMY_HASH = password.hash("fogucms-sem-utilizador-0")?
+
+const COLUMNS = "id, email, firstname, lastname, role, is_active, last_login_at, created_at, updated_at"
+
+export fn toUser(row) {
+    return {
+        id: row.id,
+        email: row.email,
+        firstname: row.firstname,
+        lastname: row.lastname,
+        role: row.role,
+        isActive: row.is_active,
+        lastLoginAt: row.last_login_at,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+    }
+}
+
+export fn checkPassword(pw, path = "password") {
+    if typeof(pw) != "str" { return [{ path: path, message: "obrigatória" }] }
+    if len(pw) < 8 { return [{ path: path, message: "pelo menos 8 caracteres" }] }
+    if len(pw) > 128 { return [{ path: path, message: "no máximo 128 caracteres" }] }
+    if !HAS_LETTER.test(pw) || !HAS_DIGIT.test(pw) { return [{ path: path, message: "tem de ter letras e números" }] }
+    return []
+}
+
+fn text(v, path, max, required, issues) {
+    if v == nil || (typeof(v) == "str" && v.trim() == "") {
+        if required { issues.push({ path: path, message: "obrigatório" }) }
+        return nil
+    }
+    if typeof(v) != "str" {
+        issues.push({ path: path, message: "tem de ser texto" })
+        return nil
+    }
+    const t = v.trim()
+    if len(t) > max { issues.push({ path: path, message: `no máximo ${max} caracteres` }) }
+    return t
+}
+
+// Valida os dados de um administrador. mode: "create" | "update" | "profile"
+fn profile(data, mode) {
+    let issues = []
+    if typeof(data) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto") }
+    const creating = mode == "create"
+    let out = {}
+    if creating || data.has("email") {
+        const email = text(data.email, "email", 320, true, issues)
+        if email != nil {
+            if !EMAIL.test(email) { issues.push({ path: "email", message: "endereço de email inválido" }) }
+            out.email = email.lower()
+        }
+    }
+    if creating || data.has("firstname") {
+        const v = text(data.firstname, "firstname", 80, true, issues)
+        if v != nil { out.firstname = v }
+    }
+    if data.has("lastname") {
+        out.lastname = text(data.lastname, "lastname", 80, false, issues) ?? ""
+    }
+    if mode != "profile" && (creating || data.has("role")) {
+        const role = data.role ?? "editor"
+        if !ROLES.contains(role) { issues.push({ path: "role", message: `um de: ${ROLES.join(", ")}` }) }
+        else { out.role = role }
+    }
+    if mode == "update" && data.has("isActive") {
+        if typeof(data.isActive) != "bool" { issues.push({ path: "isActive", message: "tem de ser true ou false" }) }
+        else { out.isActive = data.isActive }
+    }
+    if creating || (mode == "update" && data.has("password")) {
+        for i in checkPassword(data.password) { issues.push(i) }
+    }
+    if len(issues) > 0 { return nil, errors.validation("dados inválidos", issues) }
+    return out, nil
+}
+
+fn translate(e) {
+    if dbx.uniqueConstraint(e) == "fogucms_admin_users_email" {
+        return errors.validation("dados inválidos", [{ path: "email", message: "já existe um administrador com este email" }])
+    }
+    return e
+}
+
+export fn create(db) {
+    let get = fn(id) {
+        const row = db.one(`SELECT ${COLUMNS} FROM fogucms_admin_users WHERE id = $1`, [id])?
+        if row == nil { return nil, errors.notFound("administrador não encontrado") }
+        return toUser(row), nil
+    }
+
+    let insert = fn(p, pw) {
+        const hash = password.hash(pw)?
+        const [row, e] = db.one(
+            `INSERT INTO fogucms_admin_users (email, firstname, lastname, password_hash, role) VALUES ($1, $2, $3, $4, $5) RETURNING ${COLUMNS}`,
+            [p.email, p.firstname, p.lastname ?? "", hash, p.role],
+        )
+        if e != nil { return nil, translate(e) }
+        return toUser(row), nil
+    }
+
+    // há pelo menos um super-admin activo além de `id`?
+    let otherSuperAdmin = fn(id) {
+        const r = db.one("SELECT count(*)::int AS n FROM fogucms_admin_users WHERE role = 'super-admin' AND is_active AND id <> $1", [id])?
+        return r.n > 0, nil
+    }
+
+    return {
+        hasAdmin: fn() {
+            const r = db.one("SELECT EXISTS (SELECT 1 FROM fogucms_admin_users) AS v")?
+            return r.v, nil
+        },
+
+        // primeiro administrador: só quando ainda não existe nenhum
+        register: fn(data) {
+            if typeof(data) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto") }
+            const input = { email: data.email, firstname: data.firstname, lastname: data.lastname, password: data.password, role: "super-admin" }
+            const p = profile(input, "create")?
+            return dbx.tx(db, () => {
+                db.one("SELECT pg_advisory_xact_lock($1)::text AS v", [REGISTER_LOCK])?
+                const r = db.one("SELECT EXISTS (SELECT 1 FROM fogucms_admin_users) AS v")?
+                if r.v { return nil, errors.forbidden("já existe um administrador: entre com a sua conta") }
+                return insert(p, data.password)
+            })
+        },
+
+        // email e password → utilizador activo
+        authenticate: fn(email, pw) {
+            if typeof(email) != "str" || typeof(pw) != "str" || len(pw) > 128 {
+                return nil, errors.validation("dados inválidos", [{ path: "email", message: "email e password obrigatórios" }])
+            }
+            const row = db.one("SELECT id, password_hash, is_active FROM fogucms_admin_users WHERE lower(email) = lower($1)", [email.trim()])?
+            const hash = if row == nil { DUMMY_HASH } else { row.password_hash }
+            const ok = password.verify(pw, hash)?
+            if row == nil || !ok { return nil, errors.unauthorized("email ou password errados") }
+            if !row.is_active { return nil, errors.unauthorized("esta conta está desactivada") }
+            db.run("UPDATE fogucms_admin_users SET last_login_at = now() WHERE id = $1", [row.id])?
+            return get(row.id)
+        },
+
+        get: get,
+
+        list: fn() {
+            const rows = db.query(`SELECT ${COLUMNS} FROM fogucms_admin_users ORDER BY created_at, id`)?
+            return rows.map(toUser), nil
+        },
+
+        create: fn(data) {
+            const p = profile(data, "create")?
+            return insert(p, data.password)
+        },
+
+        // alteração feita por um super-admin (actor) sobre outro administrador
+        update: fn(id, data, actorId) {
+            const p = profile(data, "update")?
+            return dbx.tx(db, () => {
+                const current = get(id)?
+                const demoting = (p.has("role") && p.role != "super-admin") || p.isActive == false
+                const others = otherSuperAdmin(id)?
+                if current.role == "super-admin" && demoting && !others {
+                    return nil, errors.conflict("tem de existir pelo menos um super-admin activo")
+                }
+                if id == actorId && p.isActive == false { return nil, errors.conflict("não pode desactivar a sua própria conta") }
+                let sets = []
+                let params = [id]
+                for field, column in { email: "email", firstname: "firstname", lastname: "lastname", role: "role", isActive: "is_active" } {
+                    if p.has(field) {
+                        params.push(p[field])
+                        sets.push(`${column} = $${len(params)}`)
+                    }
+                }
+                if data.has("password") {
+                    params.push(password.hash(data.password)?)
+                    sets.push(`password_hash = $${len(params)}`)
+                }
+                if len(sets) > 0 {
+                    const [_r, e] = db.run(`UPDATE fogucms_admin_users SET ${sets.join(", ")}, updated_at = now() WHERE id = $1`, params)
+                    if e != nil { return nil, translate(e) }
+                }
+                return get(id)
+            })
+        },
+
+        // o próprio administrador: nome e email; a password exige a actual
+        updateProfile: fn(id, data) {
+            const p = profile(data, "profile")?
+            let issues = []
+            const changingPassword = typeof(data) == "map" && data.has("newPassword")
+            if changingPassword {
+                for i in checkPassword(data.newPassword, "newPassword") { issues.push(i) }
+                if typeof(data.currentPassword) != "str" { issues.push({ path: "currentPassword", message: "indique a password actual" }) }
+            }
+            if len(issues) > 0 { return nil, errors.validation("dados inválidos", issues) }
+            return dbx.tx(db, () => {
+                const row = db.one("SELECT password_hash FROM fogucms_admin_users WHERE id = $1 FOR UPDATE", [id])?
+                if row == nil { return nil, errors.notFound() }
+                let sets = []
+                let params = [id]
+                for field in ["email", "firstname", "lastname"] {
+                    if p.has(field) {
+                        params.push(p[field])
+                        sets.push(`${field} = $${len(params)}`)
+                    }
+                }
+                if changingPassword {
+                    const ok = password.verify(data.currentPassword, row.password_hash)?
+                    if !ok { return nil, errors.validation("dados inválidos", [{ path: "currentPassword", message: "password actual errada" }]) }
+                    params.push(password.hash(data.newPassword)?)
+                    sets.push(`password_hash = $${len(params)}`)
+                }
+                if len(sets) > 0 {
+                    const [_r, e] = db.run(`UPDATE fogucms_admin_users SET ${sets.join(", ")}, updated_at = now() WHERE id = $1`, params)
+                    if e != nil { return nil, translate(e) }
+                }
+                return { user: get(id)?, passwordChanged: changingPassword }, nil
+            })
+        },
+
+        remove: fn(id, actorId) {
+            if id == actorId { return nil, errors.conflict("não pode apagar a sua própria conta") }
+            return dbx.tx(db, () => {
+                const current = get(id)?
+                const others = otherSuperAdmin(id)?
+                if current.role == "super-admin" && !others {
+                    return nil, errors.conflict("tem de existir pelo menos um super-admin activo")
+                }
+                db.run("DELETE FROM fogucms_admin_users WHERE id = $1", [id])?
+                return current, nil
+            })
+        },
+    }
+}

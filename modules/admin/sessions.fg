@@ -1,0 +1,85 @@
+// Sessões do painel: token opaco e aleatório; na base só fica o SHA-256.
+// Revogar uma sessão é apagar a linha: o token deixa de valer de imediato.
+import crypto from "fogu:crypto"
+import * as errors from "../../core/errors.fg"
+import { toUser } from "./users.fg"
+
+const PREFIX = "fcs_"
+const SHORT_HOURS = 12
+const LONG_DAYS = 30
+
+fn hashOf(token) {
+    return crypto.hash("sha256", token)
+}
+
+fn toSession(row, currentId) {
+    return {
+        id: row.id,
+        userAgent: row.user_agent,
+        createdAt: row.created_at,
+        lastSeenAt: row.last_seen_at,
+        expiresAt: row.expires_at,
+        current: row.id == currentId,
+    }
+}
+
+export fn create(db) {
+    return {
+        // nova sessão; remember = 30 dias, senão 12 horas
+        open: fn(userId, userAgent, remember) {
+            const token = PREFIX + crypto.randomHex(32)
+            const id = crypto.uuidv7()
+            const ttl = if remember { `${LONG_DAYS} days` } else { `${SHORT_HOURS} hours` }
+            const agent = if typeof(userAgent) == "str" { userAgent.slice(0, 300) } else { "" }
+            const row = db.one(
+                "INSERT INTO fogucms_admin_sessions (id, user_id, token_hash, user_agent, expires_at) VALUES ($1, $2, $3, $4, now() + $5::interval) RETURNING expires_at",
+                [id, userId, hashOf(token), agent, ttl],
+            )?
+            return { token: token, sessionId: id, expiresAt: row.expires_at }, nil
+        },
+
+        // token → { user, sessionId } ou nil (expirada, revogada ou conta desactivada)
+        resolve: fn(token) {
+            if typeof(token) != "str" || !token.starts_with(PREFIX) || len(token) != len(PREFIX) + 64 { return nil, nil }
+            const row = db.one(
+                "SELECT s.id AS session_id, s.last_seen_at < now() - interval '1 minute' AS stale, u.id, u.email, u.firstname, u.lastname, u.role, u.is_active, u.last_login_at, u.created_at, u.updated_at FROM fogucms_admin_sessions s JOIN fogucms_admin_users u ON u.id = s.user_id WHERE s.token_hash = $1 AND s.expires_at > now() AND u.is_active",
+                [hashOf(token)],
+            )?
+            if row == nil { return nil, nil }
+            // actualiza "visto pela última vez" no máximo uma vez por minuto
+            if row.stale {
+                db.run("UPDATE fogucms_admin_sessions SET last_seen_at = now() WHERE id = $1", [row.session_id])?
+            }
+            return { user: toUser(row), sessionId: row.session_id }, nil
+        },
+
+        list: fn(userId, currentId) {
+            const rows = db.query(
+                "SELECT id, user_agent, created_at, last_seen_at, expires_at FROM fogucms_admin_sessions WHERE user_id = $1 AND expires_at > now() ORDER BY last_seen_at DESC",
+                [userId],
+            )?
+            return rows.map((r) => toSession(r, currentId)), nil
+        },
+
+        revoke: fn(userId, sessionId) {
+            const r = db.one("DELETE FROM fogucms_admin_sessions WHERE id = $1 AND user_id = $2 RETURNING id", [sessionId, userId])?
+            if r == nil { return nil, errors.notFound("sessão não encontrada") }
+            return nil, nil
+        },
+
+        // todas as sessões do utilizador, menos (opcionalmente) a actual
+        revokeAll: fn(userId, exceptId = nil) {
+            if exceptId == nil {
+                db.run("DELETE FROM fogucms_admin_sessions WHERE user_id = $1", [userId])?
+            } else {
+                db.run("DELETE FROM fogucms_admin_sessions WHERE user_id = $1 AND id <> $2", [userId, exceptId])?
+            }
+            return nil, nil
+        },
+
+        purgeExpired: fn() {
+            db.run("DELETE FROM fogucms_admin_sessions WHERE expires_at <= now()")?
+            return nil, nil
+        },
+    }
+}

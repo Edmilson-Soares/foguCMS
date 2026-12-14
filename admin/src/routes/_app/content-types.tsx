@@ -1,9 +1,14 @@
-import { Link, Outlet, createFileRoute } from "@tanstack/react-router";
+import { Link, Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 import { Plus } from "lucide-react";
 import { ModelNav } from "../../components/ModelNav";
 import { api } from "../../lib/api";
+import { isSuperAdmin } from "../../lib/session";
 
 export const Route = createFileRoute("/_app/content-types")({
+  // o Builder altera a base de dados: só super admins
+  beforeLoad: ({ context }) => {
+    if (!isSuperAdmin(context.me)) throw redirect({ to: "/" });
+  },
   loader: () => api.contentTypes(),
   component: BuilderLayout,
 });

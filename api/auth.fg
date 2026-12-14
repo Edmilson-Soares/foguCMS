@@ -1,0 +1,57 @@
+// Autenticação da API: sessões do painel e o token de serviço opcional.
+//
+//   Authorization: Bearer fcs_…   sessão de um administrador (login no painel)
+//   Authorization: Bearer <FOGUCMS_ADMIN_TOKEN>   token de serviço (scripts, CI);
+//                                  vale como super-admin e não tem sessão
+import crypto from "fogu:crypto"
+import * as errors from "../core/errors.fg"
+
+fn bearer(ctx) {
+    const h = ctx.headers["authorization"]
+    if typeof(h) != "str" || !h.starts_with("Bearer ") { return nil }
+    const t = h.slice(7).trim()
+    return if t == "" { nil } else { t }
+}
+
+export const SERVICE = { id: nil, email: nil, firstname: "Token de serviço", lastname: "", role: "super-admin", isActive: true, service: true }
+
+export fn create(cfg, sessions) {
+    // principal do pedido: { user, sessionId } ou nil
+    let principal = fn(ctx) {
+        const token = bearer(ctx)
+        if token == nil { return nil, nil }
+        if cfg.adminToken != nil && crypto.equal(token, cfg.adminToken) {
+            return { user: SERVICE, sessionId: nil }, nil
+        }
+        return sessions.resolve(token)
+    }
+
+    return {
+        principal: principal,
+
+        // middleware: anexa ctx.admin e ctx.sessionId, ou responde 401;
+        // os caminhos em `public` passam sem autenticação
+        middleware: fn(public, fail) {
+            return (ctx) => {
+                if public.contains(ctx.path) { return nil }
+                const [p, e] = principal(ctx)
+                if e != nil { return fail(ctx, e) }
+                if p == nil {
+                    const e2 = if bearer(ctx) == nil { errors.unauthorized() } else { errors.unauthorized("sessão inválida ou expirada") }
+                    return fail(ctx, e2)
+                }
+                ctx.admin = p.user
+                ctx.sessionId = p.sessionId
+                return nil
+            }
+        },
+    }
+}
+
+// só super-admin (modelos, administradores, definições)
+export fn requireSuperAdmin(ctx) {
+    if ctx.admin == nil || ctx.admin.role != "super-admin" {
+        return nil, errors.forbidden("só um super-admin pode fazer isto")
+    }
+    return nil, nil
+}

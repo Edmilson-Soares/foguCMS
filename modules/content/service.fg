@@ -144,7 +144,7 @@ export fn create(db, schemas, bus) {
         const t = "t0"
         const where = [query.statusCond(schema, t, ctx.status), query.filters(b, schema, t, params.filters, { registry: schemas, status: ctx.status, admin: ctx.admin })?]
         const order = query.sort(schema, t, params.sort, ctx.admin)?
-        const page = query.pagination(params.pagination)?
+        const page = query.pagination(params.pagination, ctx.defaultPageSize)?
         const fields = query.fields(schema, params.fields, ctx.admin)?
         const pop = query.populate(schema, params.populate, ctx.admin)?
         let columns = columnsOf(schema, t)

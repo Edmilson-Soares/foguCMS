@@ -1,0 +1,156 @@
+// Conta, administradores, sessões e definições (fase 2).
+//
+// Públicas
+//   GET    /admin/init                         { hasAdmin, projectName }
+//   POST   /admin/register-admin               primeiro administrador (super-admin)
+//   POST   /admin/login                        { email, password, remember }
+// Sessão
+//   POST   /admin/logout
+//   GET    /admin/users/me
+//   PUT    /admin/users/me                     { data: { firstname, lastname, email, currentPassword, newPassword } }
+//   GET    /admin/users/me/sessions
+//   DELETE /admin/users/me/sessions/:id
+//   POST   /admin/users/me/sessions/revoke-others
+//   GET    /admin/settings
+// Super-admin
+//   GET    /admin/users     POST /admin/users     PUT /admin/users/:id     DELETE /admin/users/:id
+//   PUT    /admin/settings
+import security from "fogu:security"
+import regex from "fogu:regex"
+import * as errors from "../core/errors.fg"
+import * as http from "./http.fg"
+import { requireSuperAdmin } from "./auth.fg"
+import { isUuid } from "../modules/content/query.fg"
+
+const DIGITS = regex.compile("^[0-9]{1,18}$")?
+
+export const PUBLIC = ["/admin/init", "/admin/register-admin", "/admin/login"]
+
+fn body(ctx) {
+    const [b, e] = ctx.req.json()
+    if e != nil || typeof(b) != "map" { return nil, errors.badRequest("o corpo tem de ser um objecto JSON") }
+    return b, nil
+}
+
+fn idParam(ctx) {
+    const v = ctx.params.id
+    if typeof(v) != "str" || !DIGITS.test(v) { return nil, errors.notFound() }
+    return int(v)?, nil
+}
+
+fn requireSession(ctx) {
+    if ctx.sessionId == nil { return nil, errors.forbidden("o token de serviço não tem conta: entre com um administrador") }
+    return nil, nil
+}
+
+export fn mount(r, admins) {
+    const users = admins.users
+    const sessions = admins.sessions
+    const settings = admins.settings
+
+    // tentativas de login: 5 seguidas por email, depois 1 por minuto;
+    // e um limite global que protege o CPU do argon2id
+    let perEmail = security.rateLimiter(1.0 / 60.0, 5)
+    let global = security.rateLimiter(5.0, 20)
+
+    let signIn = fn(ctx, user, remember) {
+        const s = sessions.open(user.id, ctx.headers["user-agent"], remember == true)?
+        return http.ok({ token: s.token, expiresAt: s.expiresAt, user: user }), nil
+    }
+
+    r.get("/init", http.handle((ctx) => {
+        const has = users.hasAdmin()?
+        return http.ok({ hasAdmin: has, projectName: settings.get().projectName }), nil
+    }))
+
+    r.post("/register-admin", http.handle((ctx) => {
+        const b = body(ctx)?
+        const user = users.register(b)?
+        return signIn(ctx, user, b.remember)
+    }))
+
+    r.post("/login", http.handle((ctx) => {
+        const b = body(ctx)?
+        const key = if typeof(b.email) == "str" { b.email.trim().lower() } else { "" }
+        if !global.allow() || !perEmail.allow(key) {
+            return nil, errors.fail(429, "RateLimitError", "demasiadas tentativas: espere um minuto e tente de novo")
+        }
+        const user = users.authenticate(b.email, b.password)?
+        perEmail.reset(key)
+        return signIn(ctx, user, b.remember)
+    }))
+
+    r.post("/logout", http.handle((ctx) => {
+        if ctx.sessionId != nil { sessions.revoke(ctx.admin.id, ctx.sessionId)? }
+        return nil, nil
+    }))
+
+    r.get("/users/me", http.handle((ctx) => {
+        return http.ok(ctx.admin), nil
+    }))
+
+    r.put("/users/me", http.handle((ctx) => {
+        requireSession(ctx)?
+        const data = http.data(ctx)?
+        const res = users.updateProfile(ctx.admin.id, data)?
+        // trocar a password termina as outras sessões
+        if res.passwordChanged { sessions.revokeAll(ctx.admin.id, ctx.sessionId)? }
+        return http.ok(res.user), nil
+    }))
+
+    r.get("/users/me/sessions", http.handle((ctx) => {
+        requireSession(ctx)?
+        return http.ok(sessions.list(ctx.admin.id, ctx.sessionId)?), nil
+    }))
+
+    r.post("/users/me/sessions/revoke-others", http.handle((ctx) => {
+        requireSession(ctx)?
+        sessions.revokeAll(ctx.admin.id, ctx.sessionId)?
+        return nil, nil
+    }))
+
+    r.delete("/users/me/sessions/:id", http.handle((ctx) => {
+        requireSession(ctx)?
+        if !isUuid(ctx.params.id) { return nil, errors.notFound("sessão não encontrada") }
+        sessions.revoke(ctx.admin.id, ctx.params.id)?
+        return nil, nil
+    }))
+
+    r.get("/users", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        return http.ok(users.list()?), nil
+    }))
+
+    r.post("/users", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const data = http.data(ctx)?
+        return http.ok(users.create(data)?, nil, 201), nil
+    }))
+
+    r.put("/users/:id", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const id = idParam(ctx)?
+        const data = http.data(ctx)?
+        const user = users.update(id, data, ctx.admin.id)?
+        // desactivar ou mudar a password de alguém termina as sessões dessa pessoa
+        if data.has("password") || data.isActive == false { sessions.revokeAll(id)? }
+        return http.ok(user), nil
+    }))
+
+    r.delete("/users/:id", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const id = idParam(ctx)?
+        users.remove(id, ctx.admin.id)?
+        return nil, nil
+    }))
+
+    r.get("/settings", http.handle((ctx) => {
+        return http.ok(settings.get()), nil
+    }))
+
+    r.put("/settings", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
+        const data = http.data(ctx)?
+        return http.ok(settings.update(data)?), nil
+    }))
+}

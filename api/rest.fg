@@ -7,8 +7,9 @@
 //   PUT    /api/articles/:documentId
 //   DELETE /api/articles/:documentId
 //
-// Lê a versão publicada; ?status=draft e as escritas exigem o token de
-// administração (até ao RBAC da fase 3). ?status=published numa escrita publica.
+// Lê a versão publicada; ?status=draft e as escritas exigem um administrador
+// autenticado ou o token de serviço (até ao RBAC da fase 3).
+// ?status=published numa escrita publica.
 import web from "fogu:web"
 import * as errors from "../core/errors.fg"
 import * as http from "./http.fg"
@@ -19,7 +20,7 @@ fn statusOf(p) {
     return s, nil
 }
 
-export fn mount(app, cfg, schemas, docs) {
+export fn mount(app, cfg, schemas, docs, admins) {
     let router = web.router()
 
     let resolve = fn(ctx, kind) {
@@ -30,12 +31,17 @@ export fn mount(app, cfg, schemas, docs) {
 
     let readCtx = fn(ctx, p) {
         const status = statusOf(p)?
-        if status == "draft" && !http.hasToken(ctx, cfg.adminToken) { return nil, errors.unauthorized("ver rascunhos exige autenticação") }
-        return { admin: false, status: status }, nil
+        if status == "draft" {
+            const who = admins.auth.principal(ctx)?
+            if who == nil { return nil, errors.unauthorized("ver rascunhos exige autenticação") }
+        }
+        return { admin: false, status: status, defaultPageSize: admins.settings.get().defaultPageSize }, nil
     }
 
     let writeGuard = fn(ctx) {
-        if !http.hasToken(ctx, cfg.adminToken) { return errors.unauthorized() }
+        const [who, e] = admins.auth.principal(ctx)
+        if e != nil { return e }
+        if who == nil { return errors.unauthorized() }
         return nil
     }
 

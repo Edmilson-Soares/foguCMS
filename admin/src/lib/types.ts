@@ -103,3 +103,45 @@ export interface ValidationIssue {
   path: string | string[];
   message: string;
 }
+
+// ---------------------------------------------------------------- fase 2
+
+export type Role = "super-admin" | "editor" | "author";
+
+export interface AdminUser {
+  id: number | null;
+  email: string | null;
+  firstname: string;
+  lastname: string;
+  role: Role;
+  isActive: boolean;
+  lastLoginAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+  service?: boolean;
+}
+
+export interface Session {
+  id: string;
+  userAgent: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  current: boolean;
+}
+
+export interface Settings {
+  projectName: string;
+  defaultPageSize: number;
+}
+
+export interface InitInfo {
+  hasAdmin: boolean;
+  projectName: string;
+}
+
+export interface SignIn {
+  token: string;
+  expiresAt: string;
+  user: AdminUser;
+}

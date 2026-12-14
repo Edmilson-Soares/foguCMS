@@ -22,8 +22,9 @@ export fn load(env) {
     if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
         return nil, error("FOGUCMS_DATABASE_URL tem de ser um URL postgres://")
     }
+    // token de serviço opcional (scripts, CI); o painel usa sessões
     const token = text(env, "FOGUCMS_ADMIN_TOKEN", nil)
-    if token == nil || len(token) < 32 {
+    if token != nil && len(token) < 32 {
         return nil, error("FOGUCMS_ADMIN_TOKEN tem de ter 32 caracteres ou mais")
     }
     const port = integer(env, "FOGUCMS_PORT", 1337, 1, 65535)?

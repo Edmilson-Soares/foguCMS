@@ -1,6 +1,5 @@
-// Respostas, corpo dos pedidos e autenticação provisória.
+// Respostas e corpo dos pedidos.
 import web from "fogu:web"
-import crypto from "fogu:crypto"
 import log from "fogu:log"
 import * as errors from "../core/errors.fg"
 import * as qs from "./qs.fg"
@@ -29,22 +28,6 @@ export fn data(ctx) {
 
 export fn params(ctx) {
     return qs.parse(ctx.query)
-}
-
-// Token provisório (FOGUCMS_ADMIN_TOKEN) até à autenticação da fase 2.
-// Comparação em tempo constante.
-export fn hasToken(ctx, token) {
-    const h = ctx.headers["authorization"]
-    if typeof(h) != "str" || !h.starts_with("Bearer ") { return false }
-    return crypto.equal(h.slice(7), token)
-}
-
-export fn requireToken(token) {
-    return (ctx) => {
-        if !hasToken(ctx, token) {
-            return fail(ctx, errors.unauthorized())
-        }
-    }
 }
 
 // handler(ctx) devolve (resposta, erro): o erro vira a resposta normalizada

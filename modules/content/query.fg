@@ -275,18 +275,19 @@ fn positiveInt(v, name) {
 }
 
 // pagination[page] e pagination[pageSize], ou pagination[start] e pagination[limit]
-export fn pagination(value) {
+export fn pagination(value, defaultSize = nil) {
     const p = value ?? {}
+    const fallback = defaultSize ?? DEFAULT_PAGE_SIZE
     if typeof(p) != "map" { return nil, errors.badRequest("pagination: objecto esperado") }
     const withCount = p.withCount != false && p.withCount != "false"
     if p.start != nil || p.limit != nil {
         const start = positiveInt(p.start ?? 0, "start")?
-        const limit = positiveInt(p.limit ?? DEFAULT_PAGE_SIZE, "limit")?
+        const limit = positiveInt(p.limit ?? fallback, "limit")?
         if limit < 1 || limit > MAX_PAGE_SIZE { return nil, errors.badRequest(`pagination.limit: de 1 a ${MAX_PAGE_SIZE}`) }
         return { mode: "offset", start: start, limit: limit, offset: start, withCount: withCount }, nil
     }
     const page = positiveInt(p.page ?? 1, "page")?
-    const size = positiveInt(p.pageSize ?? DEFAULT_PAGE_SIZE, "pageSize")?
+    const size = positiveInt(p.pageSize ?? fallback, "pageSize")?
     if page < 1 { return nil, errors.badRequest("pagination.page: a partir de 1") }
     if size < 1 || size > MAX_PAGE_SIZE { return nil, errors.badRequest(`pagination.pageSize: de 1 a ${MAX_PAGE_SIZE}`) }
     return { mode: "page", page: page, pageSize: size, limit: size, offset: (page - 1) * size, withCount: withCount }, nil

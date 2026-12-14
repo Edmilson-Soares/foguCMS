@@ -36,6 +36,16 @@ let app = server.build(cfg, db, registry, docs, state)
 let [srv, le] = app.listen(`${cfg.host}:${cfg.port}`, { quiet: true, maxBody: cfg.maxBody })
 if le != nil { die("não consegui abrir a porta", le) }
 log.info("fogucms pronto", { url: `http://${cfg.host}:${cfg.port}` })
+if cfg.adminToken != nil { log.warn("token de serviço activo (FOGUCMS_ADMIN_TOKEN): vale como super-admin") }
+
+// sessões expiradas: limpeza à hora (o estado vive no PostgreSQL)
+fg fn() {
+    loop {
+        const [_r, pe] = db.run("DELETE FROM fogucms_admin_sessions WHERE expires_at <= now()")
+        if pe != nil { log.warn("limpeza de sessões falhou", { msg: pe.message }) }
+        Fogu.sleep(1h)
+    }
+}()
 
 Fogu.signal.wait()
 

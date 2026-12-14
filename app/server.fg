@@ -5,9 +5,24 @@ import * as errors from "../core/errors.fg"
 import * as http from "../api/http.fg"
 import * as rest from "../api/rest.fg"
 import * as admin from "../api/admin.fg"
+import * as auth from "../api/auth.fg"
+import * as adminUsers from "../modules/admin/users.fg"
+import * as adminSessions from "../modules/admin/sessions.fg"
+import * as adminSettings from "../modules/admin/settings.fg"
+
+// administradores, sessões e definições (fase 2)
+export fn services(cfg, db) {
+    const users = adminUsers.create(db)
+    const sessions = adminSessions.create(db)
+    let settings = adminSettings.create(db)
+    settings.load()?
+    return { users: users, sessions: sessions, settings: settings, auth: auth.create(cfg, sessions) }, nil
+}
 
 // state: { ready: bool }
 export fn build(cfg, db, schemas, docs, state) {
+    const [admins, ae] = services(cfg, db)
+    if ae != nil { panic(`não consegui carregar as definições: ${ae.message}`) }
     let app = web.app()
     app.use(web.securityHeaders())
     if len(cfg.corsOrigins) > 0 {
@@ -34,8 +49,8 @@ export fn build(cfg, db, schemas, docs, state) {
         return web.json({ status: if ready { "ready" } else { "not_ready" } }, { status: if ready { 200 } else { 503 } })
     })
 
-    rest.mount(app, cfg, schemas, docs)
-    admin.mount(app, cfg, schemas, docs)
+    rest.mount(app, cfg, schemas, docs, admins)
+    admin.mount(app, cfg, schemas, docs, admins)
 
     app.all("*", (ctx) => http.fail(ctx, errors.notFound()))
     app.onError((ctx, e) => {

@@ -11,12 +11,18 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as AppRouteImport } from './routes/_app'
 import { Route as LoginRouteImport } from './routes/login'
+import { Route as RegisterRouteImport } from './routes/register'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
 import { Route as AppContentManagerRouteImport } from './routes/_app/content-manager'
 import { Route as AppContentTypesRouteImport } from './routes/_app/content-types'
+import { Route as AppSettingsRouteImport } from './routes/_app/settings'
 import { Route as AppContentManagerIndexRouteImport } from './routes/_app/content-manager/index'
 import { Route as AppContentTypesIndexRouteImport } from './routes/_app/content-types/index'
 import { Route as AppContentTypesUidRouteImport } from './routes/_app/content-types/$uid'
+import { Route as AppSettingsIndexRouteImport } from './routes/_app/settings/index'
+import { Route as AppSettingsProfileRouteImport } from './routes/_app/settings/profile'
+import { Route as AppSettingsSessionsRouteImport } from './routes/_app/settings/sessions'
+import { Route as AppSettingsUsersRouteImport } from './routes/_app/settings/users'
 import { Route as AppContentManagerUidIndexRouteImport } from './routes/_app/content-manager/$uid/index'
 import { Route as AppContentManagerUidDocumentIdRouteImport } from './routes/_app/content-manager/$uid/$documentId'
 
@@ -27,6 +33,11 @@ const AppRoute = AppRouteImport.update({
 const LoginRoute = LoginRouteImport.update({
   id: '/login',
   path: '/login',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const RegisterRoute = RegisterRouteImport.update({
+  id: '/register',
+  path: '/register',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AppIndexRoute = AppIndexRouteImport.update({
@@ -44,6 +55,11 @@ const AppContentTypesRoute = AppContentTypesRouteImport.update({
   path: '/content-types',
   getParentRoute: () => AppRoute,
 } as any)
+const AppSettingsRoute = AppSettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppContentManagerIndexRoute = AppContentManagerIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -58,6 +74,26 @@ const AppContentTypesUidRoute = AppContentTypesUidRouteImport.update({
   id: '/$uid',
   path: '/$uid',
   getParentRoute: () => AppContentTypesRoute,
+} as any)
+const AppSettingsIndexRoute = AppSettingsIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
+const AppSettingsProfileRoute = AppSettingsProfileRouteImport.update({
+  id: '/profile',
+  path: '/profile',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
+const AppSettingsSessionsRoute = AppSettingsSessionsRouteImport.update({
+  id: '/sessions',
+  path: '/sessions',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
+const AppSettingsUsersRoute = AppSettingsUsersRouteImport.update({
+  id: '/users',
+  path: '/users',
+  getParentRoute: () => AppSettingsRoute,
 } as any)
 const AppContentManagerUidIndexRoute =
   AppContentManagerUidIndexRouteImport.update({
@@ -75,20 +111,31 @@ const AppContentManagerUidDocumentIdRoute =
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
   '/login': typeof LoginRoute
+  '/register': typeof RegisterRoute
   '/content-manager': typeof AppContentManagerRouteWithChildren
   '/content-types': typeof AppContentTypesRouteWithChildren
+  '/settings': typeof AppSettingsRouteWithChildren
   '/content-types/$uid': typeof AppContentTypesUidRoute
+  '/settings/profile': typeof AppSettingsProfileRoute
+  '/settings/sessions': typeof AppSettingsSessionsRoute
+  '/settings/users': typeof AppSettingsUsersRoute
   '/content-manager/': typeof AppContentManagerIndexRoute
   '/content-types/': typeof AppContentTypesIndexRoute
+  '/settings/': typeof AppSettingsIndexRoute
   '/content-manager/$uid/$documentId': typeof AppContentManagerUidDocumentIdRoute
   '/content-manager/$uid/': typeof AppContentManagerUidIndexRoute
 }
 export interface FileRoutesByTo {
   '/login': typeof LoginRoute
+  '/register': typeof RegisterRoute
   '/': typeof AppIndexRoute
   '/content-types/$uid': typeof AppContentTypesUidRoute
+  '/settings/profile': typeof AppSettingsProfileRoute
+  '/settings/sessions': typeof AppSettingsSessionsRoute
+  '/settings/users': typeof AppSettingsUsersRoute
   '/content-manager': typeof AppContentManagerIndexRoute
   '/content-types': typeof AppContentTypesIndexRoute
+  '/settings': typeof AppSettingsIndexRoute
   '/content-manager/$uid/$documentId': typeof AppContentManagerUidDocumentIdRoute
   '/content-manager/$uid': typeof AppContentManagerUidIndexRoute
 }
@@ -96,12 +143,18 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/_app': typeof AppRouteWithChildren
   '/login': typeof LoginRoute
+  '/register': typeof RegisterRoute
   '/_app/content-manager': typeof AppContentManagerRouteWithChildren
   '/_app/content-types': typeof AppContentTypesRouteWithChildren
+  '/_app/settings': typeof AppSettingsRouteWithChildren
   '/_app/': typeof AppIndexRoute
   '/_app/content-types/$uid': typeof AppContentTypesUidRoute
+  '/_app/settings/profile': typeof AppSettingsProfileRoute
+  '/_app/settings/sessions': typeof AppSettingsSessionsRoute
+  '/_app/settings/users': typeof AppSettingsUsersRoute
   '/_app/content-manager/': typeof AppContentManagerIndexRoute
   '/_app/content-types/': typeof AppContentTypesIndexRoute
+  '/_app/settings/': typeof AppSettingsIndexRoute
   '/_app/content-manager/$uid/$documentId': typeof AppContentManagerUidDocumentIdRoute
   '/_app/content-manager/$uid/': typeof AppContentManagerUidIndexRoute
 }
@@ -110,32 +163,49 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/login'
+    | '/register'
     | '/content-manager'
     | '/content-types'
+    | '/settings'
     | '/content-types/$uid'
+    | '/settings/profile'
+    | '/settings/sessions'
+    | '/settings/users'
     | '/content-manager/'
     | '/content-types/'
+    | '/settings/'
     | '/content-manager/$uid/$documentId'
     | '/content-manager/$uid/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/login'
+    | '/register'
     | '/'
     | '/content-types/$uid'
+    | '/settings/profile'
+    | '/settings/sessions'
+    | '/settings/users'
     | '/content-manager'
     | '/content-types'
+    | '/settings'
     | '/content-manager/$uid/$documentId'
     | '/content-manager/$uid'
   id:
     | '__root__'
     | '/_app'
     | '/login'
+    | '/register'
     | '/_app/content-manager'
     | '/_app/content-types'
+    | '/_app/settings'
     | '/_app/'
     | '/_app/content-types/$uid'
+    | '/_app/settings/profile'
+    | '/_app/settings/sessions'
+    | '/_app/settings/users'
     | '/_app/content-manager/'
     | '/_app/content-types/'
+    | '/_app/settings/'
     | '/_app/content-manager/$uid/$documentId'
     | '/_app/content-manager/$uid/'
   fileRoutesById: FileRoutesById
@@ -143,6 +213,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   AppRoute: typeof AppRouteWithChildren
   LoginRoute: typeof LoginRoute
+  RegisterRoute: typeof RegisterRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -159,6 +230,13 @@ declare module '@tanstack/react-router' {
       path: '/login'
       fullPath: '/login'
       preLoaderRoute: typeof LoginRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/register': {
+      id: '/register'
+      path: '/register'
+      fullPath: '/register'
+      preLoaderRoute: typeof RegisterRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/_app/': {
@@ -182,6 +260,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppContentTypesRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/settings': {
+      id: '/_app/settings'
+      path: '/settings'
+      fullPath: '/settings'
+      preLoaderRoute: typeof AppSettingsRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/content-manager/': {
       id: '/_app/content-manager/'
       path: '/'
@@ -202,6 +287,34 @@ declare module '@tanstack/react-router' {
       fullPath: '/content-types/$uid'
       preLoaderRoute: typeof AppContentTypesUidRouteImport
       parentRoute: typeof AppContentTypesRoute
+    }
+    '/_app/settings/': {
+      id: '/_app/settings/'
+      path: '/'
+      fullPath: '/settings/'
+      preLoaderRoute: typeof AppSettingsIndexRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
+    '/_app/settings/profile': {
+      id: '/_app/settings/profile'
+      path: '/profile'
+      fullPath: '/settings/profile'
+      preLoaderRoute: typeof AppSettingsProfileRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
+    '/_app/settings/sessions': {
+      id: '/_app/settings/sessions'
+      path: '/sessions'
+      fullPath: '/settings/sessions'
+      preLoaderRoute: typeof AppSettingsSessionsRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
+    '/_app/settings/users': {
+      id: '/_app/settings/users'
+      path: '/users'
+      fullPath: '/settings/users'
+      preLoaderRoute: typeof AppSettingsUsersRouteImport
+      parentRoute: typeof AppSettingsRoute
     }
     '/_app/content-manager/$uid/': {
       id: '/_app/content-manager/$uid/'
@@ -249,15 +362,35 @@ const AppContentTypesRouteWithChildren = AppContentTypesRoute._addFileChildren(
   AppContentTypesRouteChildren,
 )
 
+interface AppSettingsRouteChildren {
+  AppSettingsProfileRoute: typeof AppSettingsProfileRoute
+  AppSettingsSessionsRoute: typeof AppSettingsSessionsRoute
+  AppSettingsUsersRoute: typeof AppSettingsUsersRoute
+  AppSettingsIndexRoute: typeof AppSettingsIndexRoute
+}
+
+const AppSettingsRouteChildren: AppSettingsRouteChildren = {
+  AppSettingsProfileRoute: AppSettingsProfileRoute,
+  AppSettingsSessionsRoute: AppSettingsSessionsRoute,
+  AppSettingsUsersRoute: AppSettingsUsersRoute,
+  AppSettingsIndexRoute: AppSettingsIndexRoute,
+}
+
+const AppSettingsRouteWithChildren = AppSettingsRoute._addFileChildren(
+  AppSettingsRouteChildren,
+)
+
 interface AppRouteChildren {
   AppContentManagerRoute: typeof AppContentManagerRouteWithChildren
   AppContentTypesRoute: typeof AppContentTypesRouteWithChildren
+  AppSettingsRoute: typeof AppSettingsRouteWithChildren
   AppIndexRoute: typeof AppIndexRoute
 }
 
 const AppRouteChildren: AppRouteChildren = {
   AppContentManagerRoute: AppContentManagerRouteWithChildren,
   AppContentTypesRoute: AppContentTypesRouteWithChildren,
+  AppSettingsRoute: AppSettingsRouteWithChildren,
   AppIndexRoute: AppIndexRoute,
 }
 
@@ -266,6 +399,7 @@ const AppRouteWithChildren = AppRoute._addFileChildren(AppRouteChildren)
 const rootRouteChildren: RootRouteChildren = {
   AppRoute: AppRouteWithChildren,
   LoginRoute: LoginRoute,
+  RegisterRoute: RegisterRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

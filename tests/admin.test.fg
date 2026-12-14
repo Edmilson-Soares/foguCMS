@@ -1,0 +1,201 @@
+// Critério da fase 2: administradores, sessões, papéis e definições.
+import { test, describe, expect, beforeAll, afterAll } from "fogu:test"
+import json from "fogu:json"
+import * as apoio from "./apoio.fg"
+import * as server from "../app/server.fg"
+import * as schemas from "../modules/schemas/service.fg"
+import * as content from "../modules/content/service.fg"
+import * as events from "../core/events.fg"
+
+describe("administradores e sessões", () => {
+    let db = nil
+    let h = nil
+    // sem token de serviço: tudo passa por sessões
+    const cfg = { adminToken: nil, corsOrigins: [] }
+    const OWNER = { email: "Dona@Exemplo.pt", password: "segredo-forte-1", firstname: "Dona", lastname: "Silva" }
+
+    let call = fn(method, path, body = nil, token = nil) {
+        let headers = { "content-type": "application/json", "user-agent": "testes/1.0" }
+        if token != nil { headers.authorization = "Bearer " + token }
+        const r = h({ method: method, path: path, headers: headers, body: if body == nil { "" } else { json.stringify(body) } })
+        const parsed = if r.body == "" { nil } else { json.parse(r.body)? }
+        return { status: r.status, body: parsed }
+    }
+
+    let login = fn(email, pw, remember = false) {
+        return call("POST", "/admin/login", { email: email, password: pw, remember: remember })
+    }
+
+    // estado partilhado entre os testes, por ordem
+    let s = { owner: nil, ownerToken: nil, editorId: nil, editorToken: nil }
+
+    beforeAll(() => {
+        db = apoio.freshDb()?
+        let registry = schemas.create(db)
+        registry.reload()?
+        const docs = content.create(db, registry, events.create())
+        h = server.build(cfg, db, registry, docs, { ready: true }).handler()
+    })
+    afterAll(() => db.close())
+
+    test("sem administradores, o painel pede o registo", () => {
+        const r = call("GET", "/admin/init")
+        expect(r.status).toBe(200)
+        expect(r.body.data).toEqual({ hasAdmin: false, projectName: "FoguCMS" })
+        expect(call("GET", "/admin/content-types").status).toBe(401)
+    })
+
+    test("o registo valida os dados", () => {
+        const r = call("POST", "/admin/register-admin", { email: "nada", password: "curta", firstname: "" })
+        expect(r.status).toBe(400)
+        const paths = r.body.error.details.errors.map((e) => e.path)
+        expect(paths).toContain("email")
+        expect(paths).toContain("password")
+        expect(paths).toContain("firstname")
+        const weak = call("POST", "/admin/register-admin", { email: "a@b.pt", password: "sóletrasaqui", firstname: "A" })
+        expect(weak.body.error.details.errors[0].message).toBe("tem de ter letras e números")
+    })
+
+    test("o primeiro administrador é super-admin e fica com sessão", () => {
+        const r = call("POST", "/admin/register-admin", OWNER)
+        expect(r.status).toBe(200)
+        expect(r.body.data.token.starts_with("fcs_")).toBe(true)
+        expect(r.body.data.user.email).toBe("dona@exemplo.pt")
+        expect(r.body.data.user.role).toBe("super-admin")
+        expect(r.body.data.user.has("password")).toBe(false)
+        s.ownerToken = r.body.data.token
+        s.owner = r.body.data.user
+        expect(call("GET", "/admin/users/me", nil, s.ownerToken).body.data.firstname).toBe("Dona")
+        expect(call("GET", "/admin/init").body.data.hasAdmin).toBe(true)
+    })
+
+    test("depois do primeiro, o registo público fecha", () => {
+        const r = call("POST", "/admin/register-admin", { email: "outra@exemplo.pt", password: "segredo-forte-2", firstname: "Outra" })
+        expect(r.status).toBe(403)
+    })
+
+    test("login: credenciais erradas, email com maiúsculas e sessão nova", () => {
+        expect(login("dona@exemplo.pt", "errada-123").status).toBe(401)
+        expect(login("ninguem@exemplo.pt", "errada-123").body.error.message).toBe("email ou password errados")
+        const ok = login("DONA@exemplo.pt", OWNER.password, true)
+        expect(ok.status).toBe(200)
+        expect(ok.body.data.token).not.toBe(s.ownerToken)
+        expect(call("GET", "/admin/users/me", nil, ok.body.data.token).body.data.id).toBe(s.owner.id)
+    })
+
+    test("um token inválido não entra", () => {
+        const r = call("GET", "/admin/users/me", nil, "fcs_" + "0".repeat(64))
+        expect(r.status).toBe(401)
+        expect(r.body.error.message).toBe("sessão inválida ou expirada")
+    })
+
+    test("o super-admin cria um editor; email repetido é recusado", () => {
+        const r = call("POST", "/admin/users", { data: { email: "editor@exemplo.pt", password: "editor-forte-1", firstname: "Edu", role: "editor" } }, s.ownerToken)
+        expect(r.status).toBe(201)
+        expect(r.body.data.role).toBe("editor")
+        s.editorId = r.body.data.id
+        const dup = call("POST", "/admin/users", { data: { email: "EDITOR@exemplo.pt", password: "editor-forte-1", firstname: "Outro" } }, s.ownerToken)
+        expect(dup.status).toBe(400)
+        expect(dup.body.error.details.errors[0]).toEqual({ path: "email", message: "já existe um administrador com este email" })
+        expect(call("GET", "/admin/users", nil, s.ownerToken).body.data).toHaveLength(2)
+    })
+
+    test("o editor usa o Content Manager mas não o Builder nem a gestão", () => {
+        s.editorToken = login("editor@exemplo.pt", "editor-forte-1").body.data.token
+        expect(call("GET", "/admin/content-types", nil, s.editorToken).status).toBe(200)
+        expect(call("POST", "/admin/content-types", { data: apoio.CATEGORY_PLAIN }, s.editorToken).status).toBe(403)
+        expect(call("GET", "/admin/users", nil, s.editorToken).status).toBe(403)
+        expect(call("PUT", "/admin/settings", { data: { projectName: "X" } }, s.editorToken).status).toBe(403)
+
+        expect(call("POST", "/admin/content-types", { data: apoio.CATEGORY_PLAIN }, s.ownerToken).status).toBe(201)
+        const created = call("POST", "/admin/content-manager/api::category.category", { data: { name: "Fogo" } }, s.editorToken)
+        expect(created.status).toBe(201)
+    })
+
+    test("não se pode ficar sem super-admin nem apagar a própria conta", () => {
+        const demote = call("PUT", `/admin/users/${s.owner.id}`, { data: { role: "editor" } }, s.ownerToken)
+        expect(demote.status).toBe(409)
+        expect(call("DELETE", `/admin/users/${s.owner.id}`, nil, s.ownerToken).status).toBe(409)
+        expect(call("PUT", "/admin/users/abc", { data: {} }, s.ownerToken).status).toBe(404)
+    })
+
+    test("sessões: listar, revogar as outras, terminar a actual", () => {
+        const list = call("GET", "/admin/users/me/sessions", nil, s.ownerToken).body.data
+        expect(len(list)).toBe(2)
+        expect(list.filter((x) => x.current)).toHaveLength(1)
+        expect(list[0].userAgent).toBe("testes/1.0")
+
+        expect(call("POST", "/admin/users/me/sessions/revoke-others", nil, s.ownerToken).status).toBe(204)
+        expect(call("GET", "/admin/users/me/sessions", nil, s.ownerToken).body.data).toHaveLength(1)
+
+        const extra = login("dona@exemplo.pt", OWNER.password).body.data.token
+        const mine = call("GET", "/admin/users/me/sessions", nil, extra).body.data.filter((x) => !x.current)[0]
+        expect(call("DELETE", `/admin/users/me/sessions/${mine.id}`, nil, extra).status).toBe(204)
+        expect(call("GET", "/admin/users/me", nil, s.ownerToken).status).toBe(401)
+        expect(call("DELETE", "/admin/users/me/sessions/nao-e-uuid", nil, extra).status).toBe(404)
+
+        expect(call("POST", "/admin/logout", nil, extra).status).toBe(204)
+        expect(call("GET", "/admin/users/me", nil, extra).status).toBe(401)
+        s.ownerToken = login("dona@exemplo.pt", OWNER.password).body.data.token
+    })
+
+    test("perfil: mudar a password exige a actual e termina as outras sessões", () => {
+        const other = login("editor@exemplo.pt", "editor-forte-1").body.data.token
+        const wrong = call("PUT", "/admin/users/me", { data: { currentPassword: "nao-e-esta-1", newPassword: "nova-forte-22" } }, s.editorToken)
+        expect(wrong.status).toBe(400)
+        expect(wrong.body.error.details.errors[0].path).toBe("currentPassword")
+
+        const ok = call("PUT", "/admin/users/me", { data: { firstname: "Eduardo", currentPassword: "editor-forte-1", newPassword: "nova-forte-22" } }, s.editorToken)
+        expect(ok.status).toBe(200)
+        expect(ok.body.data.firstname).toBe("Eduardo")
+        expect(call("GET", "/admin/users/me", nil, s.editorToken).status).toBe(200)
+        expect(call("GET", "/admin/users/me", nil, other).status).toBe(401)
+        expect(login("editor@exemplo.pt", "editor-forte-1").status).toBe(401)
+        expect(login("editor@exemplo.pt", "nova-forte-22").status).toBe(200)
+    })
+
+    test("desactivar um administrador corta as sessões e o login", () => {
+        const r = call("PUT", `/admin/users/${s.editorId}`, { data: { isActive: false } }, s.ownerToken)
+        expect(r.status).toBe(200)
+        expect(r.body.data.isActive).toBe(false)
+        expect(call("GET", "/admin/users/me", nil, s.editorToken).status).toBe(401)
+        expect(login("editor@exemplo.pt", "nova-forte-22").body.error.message).toBe("esta conta está desactivada")
+        expect(call("DELETE", `/admin/users/${s.editorId}`, nil, s.ownerToken).status).toBe(204)
+    })
+
+    test("definições: validação e tamanho de página por omissão na REST", () => {
+        const bad = call("PUT", "/admin/settings", { data: { defaultPageSize: 500, outra: 1 } }, s.ownerToken)
+        expect(bad.status).toBe(400)
+        expect(bad.body.error.details.errors.map((e) => e.path)).toEqual(["outra", "defaultPageSize"])
+
+        const ok = call("PUT", "/admin/settings", { data: { projectName: "Revista", defaultPageSize: 2 } }, s.ownerToken)
+        expect(ok.body.data).toEqual({ projectName: "Revista", defaultPageSize: 2 })
+        expect(call("GET", "/admin/init").body.data.projectName).toBe("Revista")
+
+        for name in ["Água", "Terra"] {
+            call("POST", "/api/categories?status=published", { data: { name: name } }, s.ownerToken)
+        }
+        const r = call("GET", "/api/categories")
+        expect(r.body.meta.pagination.pageSize).toBe(2)
+        expect(r.body.data).toHaveLength(2)
+        // "Fogo" é só rascunho: a REST pública vê as duas publicadas
+        const wide = call("GET", "/api/categories?pagination[pageSize]=10&pagination[page]=1")
+        expect(wide.body.meta.pagination.pageSize).toBe(10)
+        expect(wide.body.data).toHaveLength(2)
+        expect(call("GET", "/api/categories?pagination[page]=2").body.data).toHaveLength(0)
+    })
+
+    test("a REST exige sessão para rascunhos e escritas", () => {
+        expect(call("GET", "/api/categories?status=draft").status).toBe(401)
+        expect(call("GET", "/api/categories?status=draft", nil, s.ownerToken).status).toBe(200)
+        expect(call("POST", "/api/categories", { data: { name: "Ar" } }).status).toBe(401)
+    })
+
+    test("demasiadas tentativas de login dão 429", () => {
+        let last = 0
+        for i in 0..7 {
+            last = login("alvo@exemplo.pt", "errada-123").status
+        }
+        expect(last).toBe(429)
+    })
+})

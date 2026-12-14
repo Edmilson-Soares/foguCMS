@@ -1,17 +1,19 @@
 // Cliente da API de administração. O painel não tem acesso directo à base de
 // dados: tudo passa por aqui.
-import type { ContentType, Dashboard, Definition, Entry, Pagination, Plan, ValidationIssue } from "./types";
+import type { AdminUser, ContentType, Dashboard, Definition, Entry, InitInfo, Pagination, Plan, Session, Settings, SignIn, ValidationIssue } from "./types";
 
 const BASE = (import.meta.env.VITE_FOGUCMS_URL as string | undefined) ?? "http://127.0.0.1:1337";
 const TOKEN_KEY = "fogucms.token";
 
+// "manter sessão" guarda o token em localStorage; senão, só neste separador
 export function getToken(): string | null {
-  return sessionStorage.getItem(TOKEN_KEY);
+  return sessionStorage.getItem(TOKEN_KEY) ?? localStorage.getItem(TOKEN_KEY);
 }
 
-export function setToken(token: string | null) {
-  if (token) sessionStorage.setItem(TOKEN_KEY, token);
-  else sessionStorage.removeItem(TOKEN_KEY);
+export function setToken(token: string | null, remember = false) {
+  sessionStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(TOKEN_KEY);
+  if (token) (remember ? localStorage : sessionStorage).setItem(TOKEN_KEY, token);
 }
 
 export class ApiError extends Error {
@@ -74,10 +76,31 @@ export function queryString(params: Record<string, unknown>, prefix = ""): strin
 export const api = {
   base: BASE,
 
-  // validar o token com um pedido barato
-  async check(): Promise<void> {
-    await request("GET", "/admin/content-types");
+  // ------------------------------------------------------------ conta (fase 2)
+  init: async () => (await request<InitInfo>("GET", "/admin/init")).data,
+  login: async (email: string, password: string, remember: boolean) => (await request<SignIn>("POST", "/admin/login", { email, password, remember })).data,
+  registerAdmin: async (input: { email: string; password: string; firstname: string; lastname: string; remember?: boolean }) =>
+    (await request<SignIn>("POST", "/admin/register-admin", input)).data,
+  logout: async () => {
+    await request("POST", "/admin/logout");
   },
+  me: async () => (await request<AdminUser>("GET", "/admin/users/me")).data,
+  updateMe: async (data: Record<string, unknown>) => (await request<AdminUser>("PUT", "/admin/users/me", { data })).data,
+  sessions: async () => (await request<Session[]>("GET", "/admin/users/me/sessions")).data,
+  revokeSession: async (id: string) => {
+    await request("DELETE", `/admin/users/me/sessions/${enc(id)}`);
+  },
+  revokeOtherSessions: async () => {
+    await request("POST", "/admin/users/me/sessions/revoke-others");
+  },
+  users: async () => (await request<AdminUser[]>("GET", "/admin/users")).data,
+  createUser: async (data: Record<string, unknown>) => (await request<AdminUser>("POST", "/admin/users", { data })).data,
+  updateUser: async (id: number, data: Record<string, unknown>) => (await request<AdminUser>("PUT", `/admin/users/${id}`, { data })).data,
+  deleteUser: async (id: number) => {
+    await request("DELETE", `/admin/users/${id}`);
+  },
+  settings: async () => (await request<Settings>("GET", "/admin/settings")).data,
+  updateSettings: async (data: Partial<Settings>) => (await request<Settings>("PUT", "/admin/settings", { data })).data,
 
   dashboard: async () => (await request<Dashboard>("GET", "/admin/dashboard")).data,
 

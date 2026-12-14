@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { Link, Outlet, useNavigate, useRouter } from "@tanstack/react-router";
-import { Tooltip } from "@heroui/react";
+import { Link, Outlet, getRouteApi, useNavigate, useRouter } from "@tanstack/react-router";
+import { Dropdown, Tooltip, toast } from "@heroui/react";
 import {
   Blocks,
+  ChevronsUpDown,
   FileText,
   Image,
   LayoutDashboard,
@@ -13,19 +14,25 @@ import {
   Settings,
   ShieldCheck,
   Sun,
+  UserRound,
   Users,
   Webhook,
   type LucideIcon,
 } from "lucide-react";
 import { api, setToken } from "../lib/api";
+import { fullName, isSuperAdmin, ROLE_META } from "../lib/session";
 import { applyTheme, currentTheme, type Theme } from "../lib/theme";
 import { Logo } from "./ui";
+import { UserAvatar } from "./ui-account";
+
+type To = "/" | "/content-manager" | "/content-types" | "/settings";
 
 interface NavItem {
-  to?: "/" | "/content-manager" | "/content-types";
+  to?: To;
   label: string;
   icon: LucideIcon;
   phase?: number;
+  superAdmin?: boolean;
 }
 
 const GROUPS: { title: string; items: NavItem[] }[] = [
@@ -41,7 +48,7 @@ const GROUPS: { title: string; items: NavItem[] }[] = [
   {
     title: "Construir",
     items: [
-      { to: "/content-types", label: "Content-Type Builder", icon: Blocks },
+      { to: "/content-types", label: "Content-Type Builder", icon: Blocks, superAdmin: true },
       { label: "Webhooks", icon: Webhook, phase: 5 },
       { label: "Plugins", icon: Puzzle, phase: 6 },
     ],
@@ -49,14 +56,14 @@ const GROUPS: { title: string; items: NavItem[] }[] = [
   {
     title: "Administração",
     items: [
-      { label: "Utilizadores", icon: Users, phase: 3 },
+      { to: "/settings", label: "Definições", icon: Settings },
+      { label: "Utilizadores da API", icon: Users, phase: 3 },
       { label: "Papéis e permissões", icon: ShieldCheck, phase: 3 },
-      { label: "Definições", icon: Settings, phase: 2 },
     ],
   },
 ];
 
-const host = api.base.replace(/^https?:\/\//, "");
+const app = getRouteApi("/_app");
 
 function NavLink({ item }: { item: NavItem }) {
   const Icon = item.icon;
@@ -88,36 +95,93 @@ function NavLink({ item }: { item: NavItem }) {
   );
 }
 
-export function AppShell() {
+function UserMenu() {
+  const { me } = app.useRouteContext();
   const navigate = useNavigate();
   const router = useRouter();
   const [theme, setTheme] = useState<Theme>(currentTheme());
 
-  const toggleTheme = () => {
-    const next = theme === "dark" ? "light" : "dark";
-    applyTheme(next);
-    setTheme(next);
+  const logout = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // a sessão pode já ter expirado: sair na mesma
+    }
+    setToken(null);
+    toast.success("Sessão terminada");
+    await router.invalidate();
+    await navigate({ to: "/login" });
   };
 
-  const logout = () => {
-    setToken(null);
-    router.invalidate();
-    navigate({ to: "/login" });
+  const onAction = (key: React.Key) => {
+    if (key === "profile") void navigate({ to: "/settings/profile" });
+    else if (key === "sessions") void navigate({ to: "/settings/sessions" });
+    else if (key === "theme") {
+      const next = theme === "dark" ? "light" : "dark";
+      applyTheme(next);
+      setTheme(next);
+    } else if (key === "logout") void logout();
   };
+
+  return (
+    <Dropdown>
+      <Dropdown.Trigger
+        aria-label="Menu da conta"
+        className="flex w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left transition-colors outline-none hover:bg-default/70 focus-visible:ring-2 focus-visible:ring-focus/50"
+      >
+        <UserAvatar user={me} size={32} />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[13.5px] font-medium">{fullName(me) || "Administrador"}</span>
+          <span className="block truncate text-[11.5px] font-normal text-muted">{me.service ? "Token de serviço" : ROLE_META[me.role].label}</span>
+        </span>
+        <ChevronsUpDown size={14} className="text-muted" />
+      </Dropdown.Trigger>
+      <Dropdown.Popover placement="top start" className="min-w-[232px]">
+        <div className="border-b border-separator px-3 py-2.5">
+          <div className="truncate text-[13px] font-medium">{fullName(me)}</div>
+          <div className="truncate text-[12px] text-muted">{me.email ?? "sem email"}</div>
+        </div>
+        <Dropdown.Menu onAction={onAction} aria-label="Conta">
+          <Dropdown.Item id="profile" textValue="Perfil">
+            <UserRound size={15} /> Perfil
+          </Dropdown.Item>
+          <Dropdown.Item id="sessions" textValue="Sessões">
+            <ShieldCheck size={15} /> Sessões
+          </Dropdown.Item>
+          <Dropdown.Item id="theme" textValue="Tema">
+            {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />} {theme === "dark" ? "Tema claro" : "Tema escuro"}
+          </Dropdown.Item>
+          <Dropdown.Item id="logout" textValue="Terminar sessão" variant="danger">
+            <LogOut size={15} /> Terminar sessão
+          </Dropdown.Item>
+        </Dropdown.Menu>
+      </Dropdown.Popover>
+    </Dropdown>
+  );
+}
+
+export function AppShell() {
+  const { me, settings } = app.useRouteContext();
+  const groups = GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => !i.superAdmin || isSuperAdmin(me)) }));
 
   return (
     <div className="flex h-screen overflow-hidden bg-background text-foreground">
       <aside className="flex w-[260px] shrink-0 flex-col border-r border-separator bg-sidebar">
         <div className="flex h-16 items-center gap-3 px-5">
           <Logo size={30} />
-          <div className="leading-tight">
-            <div className="text-[15px] font-semibold tracking-[-0.01em]">FoguCMS</div>
-            <div className="text-[11px] text-muted">Headless CMS · fase 1</div>
+          <div className="min-w-0 leading-tight">
+            <div className="truncate text-[15px] font-semibold tracking-[-0.01em]">{settings.projectName}</div>
+            <div className="flex items-center gap-1.5 text-[11px] text-muted">
+              <span className="size-1.5 rounded-full bg-emerald-500" />
+              <span className="truncate font-mono" title={api.base}>
+                {api.base.replace(/^https?:\/\//, "")}
+              </span>
+            </div>
           </div>
         </div>
 
         <nav className="flex-1 overflow-y-auto px-3 pt-2 pb-4" aria-label="Menu principal">
-          {GROUPS.map((g) => (
+          {groups.map((g) => (
             <div key={g.title} className="mb-5">
               <div className="mb-1.5 px-2.5 text-[11px] font-medium tracking-[0.06em] text-muted uppercase">{g.title}</div>
               <div className="flex flex-col gap-0.5">
@@ -129,34 +193,8 @@ export function AppShell() {
           ))}
         </nav>
 
-        <div className="border-t border-separator p-3">
-          <div className="flex items-center gap-2 rounded-lg px-2.5 py-2">
-            <span className="relative flex size-2">
-              <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-60" />
-              <span className="relative inline-flex size-2 rounded-full bg-emerald-500" />
-            </span>
-            <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-muted" title={api.base}>
-              {host}
-            </span>
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className="flex size-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-default hover:text-foreground"
-              aria-label={theme === "dark" ? "Mudar para tema claro" : "Mudar para tema escuro"}
-              title={theme === "dark" ? "Tema claro" : "Tema escuro"}
-            >
-              {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-            </button>
-            <button
-              type="button"
-              onClick={logout}
-              className="flex size-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-default hover:text-foreground"
-              aria-label="Sair"
-              title="Sair"
-            >
-              <LogOut size={15} />
-            </button>
-          </div>
+        <div className="border-t border-separator p-2">
+          <UserMenu />
         </div>
       </aside>
 

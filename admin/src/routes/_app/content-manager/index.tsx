@@ -3,8 +3,10 @@ import { Button } from "@heroui/react";
 import { Blocks, FileText } from "lucide-react";
 import { Page } from "../../../components/AppShell";
 import { EmptyState } from "../../../components/ui";
+import { isSuperAdmin } from "../../../lib/session";
 
 const parent = getRouteApi("/_app/content-manager");
+const app = getRouteApi("/_app");
 
 export const Route = createFileRoute("/_app/content-manager/")({
   component: ManagerIndex,
@@ -12,6 +14,7 @@ export const Route = createFileRoute("/_app/content-manager/")({
 
 function ManagerIndex() {
   const { types } = parent.useLoaderData();
+  const { me } = app.useRouteContext();
   return (
     <Page>
       <div className="pt-16">
@@ -19,11 +22,17 @@ function ManagerIndex() {
           <EmptyState
             icon={Blocks}
             title="Ainda não há modelos"
-            description="Crie um modelo no Content-Type Builder para começar a escrever conteúdo."
+            description={
+              isSuperAdmin(me)
+                ? "Crie um modelo no Content-Type Builder para começar a escrever conteúdo."
+                : "Um super admin tem de criar os modelos antes de poder escrever conteúdo."
+            }
             action={
-              <Link to="/content-types/$uid" params={{ uid: "new" }}>
-                <Button>Criar modelo</Button>
-              </Link>
+              isSuperAdmin(me) ? (
+                <Link to="/content-types/$uid" params={{ uid: "new" }}>
+                  <Button>Criar modelo</Button>
+                </Link>
+              ) : undefined
             }
           />
         ) : (

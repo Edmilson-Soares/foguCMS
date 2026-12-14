@@ -1,4 +1,5 @@
-// API de administração (exige o token de administração).
+// API de administração. Exige uma sessão de administrador (ou o token de
+// serviço); o Content-Type Builder exige o papel super-admin.
 //
 // Content-Type Builder
 //   GET    /admin/content-types
@@ -22,6 +23,8 @@
 import web from "fogu:web"
 import * as errors from "../core/errors.fg"
 import * as http from "./http.fg"
+import * as account from "./account.fg"
+import { requireSuperAdmin } from "./auth.fg"
 
 const BULK_MAX = 100
 
@@ -37,9 +40,10 @@ fn definitionBody(ctx) {
     return body, nil
 }
 
-export fn mount(app, cfg, schemas, docs) {
+export fn mount(app, cfg, schemas, docs, admins) {
     let r = web.router()
-    r.use(http.requireToken(cfg.adminToken))
+    r.use(admins.auth.middleware(account.PUBLIC, http.fail))
+    account.mount(r, admins)
 
     // ---------------------------------------------------------- content types
 
@@ -48,6 +52,7 @@ export fn mount(app, cfg, schemas, docs) {
     }))
 
     r.post("/content-types/plan", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
         const body = definitionBody(ctx)?
         const plan = schemas.plan(body.data, body.uid)?
         return http.ok(plan), nil
@@ -65,16 +70,19 @@ export fn mount(app, cfg, schemas, docs) {
     }))
 
     r.post("/content-types", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
         const body = definitionBody(ctx)?
         return http.ok(schemas.create(body.data)?, nil, 201), nil
     }))
 
     r.put("/content-types/:uid", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
         const body = definitionBody(ctx)?
         return http.ok(schemas.update(ctx.params.uid, body.data, ctx.query.force == "true")?), nil
     }))
 
     r.delete("/content-types/:uid", http.handle((ctx) => {
+        requireSuperAdmin(ctx)?
         return http.ok(schemas.remove(ctx.params.uid, ctx.query.force == "true")?), nil
     }))
 

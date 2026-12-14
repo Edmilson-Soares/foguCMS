@@ -4,6 +4,7 @@ import { ArrowUpRight, Blocks, CheckCircle2, Circle, Database, FilePen, FileText
 import { Page } from "../../components/AppShell";
 import { CopyButton, EmptyState, PageHeader, Pill } from "../../components/ui";
 import { api } from "../../lib/api";
+import { isSuperAdmin } from "../../lib/session";
 
 export const Route = createFileRoute("/_app/")({
   loader: async () => {
@@ -35,12 +36,14 @@ function greeting() {
 
 function Overview() {
   const { dashboard, types } = Route.useLoaderData();
+  const { me } = Route.useRouteContext();
+  const builder = isSuperAdmin(me);
   const { totals } = dashboard;
   const plural = new Map(types.map((t) => [t.uid, t.definition.kind === "singleType" ? t.definition.singularName : t.definition.pluralName]));
   const firstApi = types[0] ? `${api.base}/api/${plural.get(types[0].uid)}` : null;
 
   const steps = [
-    { done: types.length > 0, label: "Criar o primeiro modelo", to: "/content-types" as const },
+    { done: types.length > 0, label: "Criar o primeiro modelo", to: (builder ? "/content-types" : "/") as "/content-types" | "/" },
     { done: totals.documents > 0, label: "Escrever conteúdo", to: "/content-manager" as const },
     { done: totals.published > 0, label: "Publicar um documento", to: "/content-manager" as const },
   ];
@@ -50,16 +53,18 @@ function Overview() {
   return (
     <Page>
       <PageHeader
-        title={greeting()}
+        title={me.service ? greeting() : `${greeting()}, ${me.firstname}`}
         description="Resumo dos conteúdos e dos modelos deste servidor."
         actions={
           <>
-            <Link to="/content-types/$uid" params={{ uid: "new" }}>
-              <Button variant="secondary">
-                <Blocks size={15} />
-                Novo modelo
-              </Button>
-            </Link>
+            {builder ? (
+              <Link to="/content-types/$uid" params={{ uid: "new" }}>
+                <Button variant="secondary">
+                  <Blocks size={15} />
+                  Novo modelo
+                </Button>
+              </Link>
+            ) : null}
             <Link to="/content-manager">
               <Button>
                 <Plus size={15} />
@@ -81,21 +86,29 @@ function Overview() {
         <section>
           <div className="mb-3 flex items-center justify-between">
             <h2 className="text-[15px] font-semibold">Modelos</h2>
-            <Link to="/content-types" className="flex items-center gap-1 text-[13px] text-muted hover:text-foreground">
-              Content-Type Builder <ArrowUpRight size={14} />
-            </Link>
+            {builder ? (
+              <Link to="/content-types" className="flex items-center gap-1 text-[13px] text-muted hover:text-foreground">
+                Content-Type Builder <ArrowUpRight size={14} />
+              </Link>
+            ) : null}
           </div>
           {dashboard.contentTypes.length === 0 ? (
             <EmptyState
               icon={Blocks}
               title="Ainda não há modelos"
-              description="Um modelo define a forma do conteúdo: campos, validações e relações."
+              description={
+                builder
+                  ? "Um modelo define a forma do conteúdo: campos, validações e relações."
+                  : "Um super admin tem de criar os modelos antes de poder escrever conteúdo."
+              }
               action={
-                <Link to="/content-types/$uid" params={{ uid: "new" }}>
-                  <Button>
-                    <Plus size={15} /> Criar modelo
-                  </Button>
-                </Link>
+                builder ? (
+                  <Link to="/content-types/$uid" params={{ uid: "new" }}>
+                    <Button>
+                      <Plus size={15} /> Criar modelo
+                    </Button>
+                  </Link>
+                ) : undefined
               }
             />
           ) : (
