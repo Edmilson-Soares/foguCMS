@@ -136,7 +136,7 @@ modules/
 api/          REST pública e API de administração
 migrations/   SQL do sistema
 tests/        testes (PostgreSQL real)
-admin/        painel: React + TanStack Router + HeroUI v3 + Tailwind v4
+admin/        painel: React + TanStack Router (rotas em src/routes) + HeroUI v3 + Tailwind v4
 ```
 
 ## Testes

@@ -44,3 +44,19 @@ export function isRelation(a: Attribute) {
 export function isToOne(a: Attribute) {
   return a.relation === "manyToOne" || a.relation === "oneToOne";
 }
+
+const RTF = new Intl.RelativeTimeFormat("pt-PT", { numeric: "auto" });
+
+// "há 3 minutos", "ontem"…
+export function relativeTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return iso;
+  const s = Math.round((t - Date.now()) / 1000);
+  const abs = Math.abs(s);
+  if (abs < 45) return "agora mesmo";
+  if (abs < 3600) return RTF.format(Math.round(s / 60), "minute");
+  if (abs < 86400) return RTF.format(Math.round(s / 3600), "hour");
+  if (abs < 86400 * 30) return RTF.format(Math.round(s / 86400), "day");
+  return new Date(iso).toLocaleDateString("pt-PT", { day: "numeric", month: "short", year: "numeric" });
+}

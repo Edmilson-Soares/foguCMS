@@ -1,2 +1,109 @@
 @import "tailwindcss";
 @import "@heroui/styles";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, "SFMono-Regular", monospace;
+  --color-ember-50: oklch(0.975 0.016 60);
+  --color-ember-100: oklch(0.94 0.04 55);
+  --color-ember-400: oklch(0.74 0.17 48);
+  --color-ember-500: oklch(0.66 0.2 40);
+  --color-ember-600: oklch(0.58 0.2 35);
+}
+
+/*
+ * Tema FoguCMS sobre o HeroUI: acento "brasa", neutros quentes e superfícies
+ * com contraste suave. A ordem importa: o bloco escuro vem depois do claro.
+ */
+@layer base {
+  :root,
+  :host {
+    --radius: 0.625rem;
+    --accent: oklch(0.64 0.2 38);
+    --accent-foreground: oklch(0.99 0.005 60);
+    --focus: oklch(0.64 0.2 38);
+  }
+
+  :root,
+  .light,
+  [data-theme="light"] {
+    --background: oklch(0.982 0.002 75);
+    --surface: oklch(1 0 0);
+    --surface-secondary: oklch(0.966 0.003 75);
+    --surface-tertiary: oklch(0.948 0.004 75);
+    --overlay: oklch(1 0 0);
+    --default: oklch(0.952 0.003 75);
+    --muted: oklch(0.52 0.012 60);
+    --border: oklch(0.918 0.004 75);
+    --separator: oklch(0.935 0.004 75);
+    --field-background: oklch(1 0 0);
+    --surface-shadow: 0 0 0 1px oklch(0.2 0.01 60 / 0.06), 0 1px 2px 0 oklch(0.2 0.01 60 / 0.04);
+    --field-shadow: 0 0 0 1px oklch(0.2 0.01 60 / 0.09), 0 1px 2px 0 oklch(0.2 0.01 60 / 0.04);
+    --app-sidebar: oklch(0.972 0.003 75);
+    --app-glow: oklch(0.64 0.2 38 / 0.1);
+  }
+
+  .dark,
+  [data-theme="dark"] {
+    --background: oklch(0.16 0.004 60);
+    --surface: oklch(0.2 0.005 60);
+    --surface-secondary: oklch(0.235 0.005 60);
+    --surface-tertiary: oklch(0.26 0.005 60);
+    --overlay: oklch(0.22 0.005 60);
+    --default: oklch(0.26 0.005 60);
+    --muted: oklch(0.7 0.012 70);
+    --border: oklch(0.28 0.005 60);
+    --separator: oklch(0.26 0.005 60);
+    --field-background: oklch(0.185 0.004 60);
+    --surface-shadow: 0 0 0 1px oklch(1 0 0 / 0.07), 0 1px 2px 0 oklch(0 0 0 / 0.3);
+    --field-shadow: 0 0 0 1px oklch(1 0 0 / 0.1), 0 1px 2px 0 oklch(0 0 0 / 0.3);
+    --app-sidebar: oklch(0.18 0.004 60);
+    --app-glow: oklch(0.64 0.2 38 / 0.16);
+  }
+
+  html {
+    font-feature-settings: "cv11", "ss01", "ss03";
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: oklch(0.64 0.2 38 / 0.22);
+  }
+}
+
+@layer components {
+  .card {
+    border-radius: 14px;
+  }
+}
+
+@utility bg-sidebar {
+  background-color: var(--app-sidebar);
+}
+
+/* entrada suave das páginas */
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@utility animate-rise {
+  animation: rise 260ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-rise {
+    animation: none;
+  }
+}

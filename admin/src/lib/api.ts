@@ -83,10 +83,8 @@ export const api = {
 
   contentTypes: async () => (await request<ContentType[]>("GET", "/admin/content-types")).data,
   contentType: async (uid: string) => (await request<ContentType>("GET", `/admin/content-types/${enc(uid)}`)).data,
-  plan: async (definition: Definition, uid?: string) =>
-    (await request<Plan>("POST", "/admin/content-types/plan", { data: definition, uid })).data,
-  createContentType: async (definition: Definition) =>
-    (await request<Plan & { version: number }>("POST", "/admin/content-types", { data: definition })).data,
+  plan: async (definition: Definition, uid?: string) => (await request<Plan>("POST", "/admin/content-types/plan", { data: definition, uid })).data,
+  createContentType: async (definition: Definition) => (await request<Plan & { version: number }>("POST", "/admin/content-types", { data: definition })).data,
   updateContentType: async (uid: string, definition: Definition, force: boolean) =>
     (
       await request<Plan & { version: number }>("PUT", `/admin/content-types/${enc(uid)}${force ? "?force=true" : ""}`, {
@@ -101,8 +99,7 @@ export const api = {
     return { data: r.data, pagination: (r.meta.pagination ?? {}) as Pagination };
   },
   entry: async (uid: string, id: string) => (await request<Entry>("GET", `/admin/content-manager/${enc(uid)}/${enc(id)}?populate=*`)).data,
-  createEntry: async (uid: string, data: Record<string, unknown>) =>
-    (await request<Entry>("POST", `/admin/content-manager/${enc(uid)}`, { data })).data,
+  createEntry: async (uid: string, data: Record<string, unknown>) => (await request<Entry>("POST", `/admin/content-manager/${enc(uid)}`, { data })).data,
   updateEntry: async (uid: string, id: string, data: Record<string, unknown>) =>
     (await request<Entry>("PUT", `/admin/content-manager/${enc(uid)}/${enc(id)}`, { data })).data,
   deleteEntry: async (uid: string, id: string) => {
